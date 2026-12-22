@@ -233,9 +233,9 @@ static err_t __real_ip_napt_forward(struct pbuf *p, struct ip_hdr *h, struct net
 }
 ''' + helpers + r'''
 static ip4_addr_t ip(const char *s) { ip4_addr_t a = { inet_addr(s) }; return a; }
-static struct netif ap = { .name = "ap", .up = true, .link = true };
-static struct netif eth = { .name = "en", .up = true, .link = true };
-static struct netif sta = { .name = "st", .up = true, .link = true };
+static struct netif ap = { .name = {'a', 'p'}, .up = true, .link = true };
+static struct netif eth = { .name = {'e', 'n'}, .up = true, .link = true };
+static struct netif sta = { .name = {'s', 't'}, .up = true, .link = true };
 static bool drops(struct netif *in, struct netif *out, const char *dst) {
     struct ip_hdr h = { ip(dst), 17 };
     return __wrap_ip_napt_forward(NULL, &h, in, out) == ERR_RTE;
@@ -273,7 +273,7 @@ int main(void) {
     ap.next = &eth; netif_list = &ap; netif_default = &eth; check(&eth);
     ap.next = &sta; netif_default = &sta; check(&sta);
     ap.next = &eth; eth.next = &sta; netif_default = &eth; check(&eth); check(&sta);
-    struct netif wg = { .name = "wg", .ip = ip("100.64.0.9"), .up = true, .link = true };
+    struct netif wg = { .name = {'w', 'g'}, .ip = ip("100.64.0.9"), .up = true, .link = true };
     assert(!drops(&ap, &wg, "8.8.8.8"));          /* the tunnel itself is allowed */
     assert(forwarded > 0);
     puts("PASS: fail closed on Ethernet and WiFi uplinks while the tunnel is down");

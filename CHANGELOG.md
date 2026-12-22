@@ -11,7 +11,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fork changes
 - Based on upstream v0.1.42 to v0.1.45 (see their entries below): the closest home relay region is used from the first measurement on, a region marked to be avoided is given up, the NAT type is no longer misreported as symmetric, the peer table holds 32 peers and an online peer takes the slot of an offline one, and web UI requests may carry 2048 B of headers.
-- microlink fork (`gszigethy/microlink` ed20d9e) merges upstream 58a7f65 on top of the idle-traffic changes. The merge was clean; the idle-peer rule and the Ethernet uplink address are unchanged.
+- microlink fork (`gszigethy/microlink` 31742c9) merges upstream 58a7f65 on top of the idle-traffic changes. The merge was clean; the idle-peer rule and the Ethernet uplink address are unchanged.
 - Host test for the fail-closed rule with a wired and a Wi-Fi uplink.
 - Released straight to the stable channel, without a beta.
 
