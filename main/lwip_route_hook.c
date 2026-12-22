@@ -36,6 +36,8 @@
 #include "lwip/pbuf.h"
 #include "lwip/prot/ip4.h"
 #include "lwip/tcpip.h"
+#include "nvs.h"
+#include "nvs_params.h" /* NVS_NAMESPACE */
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -98,6 +100,13 @@ static inline bool netif_is_ap(const struct netif *n)
     return n && n->name[0] == 'a' && n->name[1] == 'p';
 }
 
+/* An interface that leaves the router outside the tunnel, whatever its state:
+ * the wired ETH or WiFi STA uplink. The fail-closed checks use this one, so a
+ * link or address change cannot take an interface out of their reach. */
+static inline bool netif_is_outside_tunnel(const struct netif *n) {
+    return n && !netif_is_wg(n) && !netif_is_ap(n) && !(n->name[0] == 'l' && n->name[1] == 'o');
+}
+
 /* True when this netif is an upstream uplink: up and link-up with an address,
  * and none of the downstream AP, the WG overlay or lwIP's loopback ("lo",
  * present with CONFIG_LWIP_NETIF_LOOPBACK). Structural rather than one name,
@@ -107,11 +116,10 @@ static inline bool netif_is_ap(const struct netif *n)
  * addressed from CGNAT space (Starlink, many LTE routers) still counts. */
 static inline bool netif_is_uplink(const struct netif *n)
 {
-    if (!n || !netif_is_up(n) || !netif_is_link_up(n)) return false;
+    if (!netif_is_outside_tunnel(n) || !netif_is_up(n) || !netif_is_link_up(n))
+        return false;
     const ip4_addr_t *addr = netif_ip4_addr(n);
-    if (addr == NULL || ip4_addr_isany_val(*addr)) return false;
-    if (netif_is_ap(n) || netif_is_wg(n)) return false;
-    return !(n->name[0] == 'l' && n->name[1] == 'o');
+    return addr != NULL && !ip4_addr_isany_val(*addr);
 }
 
 /* The upstream uplink, whichever interface it happens to be.
@@ -137,6 +145,69 @@ static struct netif *find_uplink_netif(void)
     return fallback;
 }
 
+/* The real (non-tunnel) interface whose own prefix holds dst, or NULL. The
+ * longest prefix wins: a wide uplink such as 192.168.0.0/16 can cover the AP
+ * subnet, whose clients must stay on the AP. */
+static struct netif *find_onlink_netif(uint32_t dst_hbo) {
+    extern struct netif *netif_list;
+    struct netif *best = NULL;
+    uint32_t best_mask = 0;
+    for (struct netif *n = netif_list; n; n = n->next) {
+        if (netif_is_wg(n) || !netif_is_up(n) || !netif_is_link_up(n))
+            continue;
+        const ip4_addr_t *addr = netif_ip4_addr(n);
+        const ip4_addr_t *mask = netif_ip4_netmask(n);
+        if (addr == NULL || mask == NULL || ip4_addr_isany_val(*addr))
+            continue;
+        uint32_t mask_hbo = lwip_ntohl(mask->addr);
+        if (((dst_hbo ^ lwip_ntohl(addr->addr)) & mask_hbo) == 0 && mask_hbo > best_mask) {
+            best = n;
+            best_mask = mask_hbo;
+        }
+    }
+    return best;
+}
+
+/* Tailnet addresses of every known peer (network byte order), published by
+ * the route supervisor in TCP/IP context. The tunnel netif only exists once
+ * the control plane has answered (seconds after boot, and not at all while the
+ * uplink blocks it); microlink has the peers of the last session cached long
+ * before. */
+/* Table peers and parked peers (netmap members without a tunnel slot). */
+#define ROUTE_HOOK_MAX_PEER_IPS (CONFIG_ML_MAX_PEERS + CONFIG_ML_PARKED_PEERS)
+static uint32_t s_peer_ips[ROUTE_HOOK_MAX_PEER_IPS];
+static int s_peer_ip_count = 0;
+
+/* True if dst is a peer the tunnel or the published peer list knows. */
+static bool is_tailnet_peer(uint32_t dst_hbo) {
+    uint32_t dst_nbo = lwip_htonl(dst_hbo);
+    struct netif *wg = find_wg_netif();
+    /* Both sources: the tunnel's table fills only after its netif is up, and
+     * holds at most its own slots. */
+    if (wg && microlink_wg_has_peer_ip(wg, dst_nbo))
+        return true;
+    for (int i = 0; i < s_peer_ip_count; i++) {
+        if (s_peer_ips[i] == dst_nbo)
+            return true;
+    }
+    return false;
+}
+
+/* The subnet route a peer advertises for dst, or NULL. */
+static const tailscale_accepted_route_t *find_accepted_route(uint32_t dst_hbo) {
+    if (!tailscale_accept_routes)
+        return NULL;
+    for (int i = 0; i < tailscale_accepted_routes_count; i++) {
+        uint8_t plen = tailscale_accepted_routes[i].prefix_len;
+        if (plen == 0 || plen > 32)
+            continue;
+        uint32_t mask = (plen == 32) ? 0xFFFFFFFFUL : (0xFFFFFFFFUL << (32 - plen));
+        if ((dst_hbo & mask) == (tailscale_accepted_routes[i].network & mask))
+            return &tailscale_accepted_routes[i];
+    }
+    return NULL;
+}
+
 /* An uplink can live in 100.64.0.0/10 itself, or hand out a resolver from
  * it: Starlink, many LTE/5G routers and some ISPs do. "CGNAT destination ->
  * always the tunnel" then captures traffic only the uplink can carry -- the
@@ -155,29 +226,20 @@ static struct netif *find_uplink_netif(void)
  * Returns NULL when the tunnel rule should apply. *why gets a short reason
  * for route_explain(). Runs in the TCP/IP thread from the hook. */
 static struct netif *cgnat_local_exception(uint32_t dst_hbo, const char **why) {
-    extern struct netif *netif_list;
     ip4_addr_t dst;
     dst.addr = lwip_htonl(dst_hbo);
 
-    if (microlink_wg_has_peer_ip(find_wg_netif(), dst.addr))
+    /* With neither a tunnel nor a peer list no address is a known peer: the
+     * exceptions below still let the uplink keep its own subnet, resolver and
+     * DHCP server, and every other CGNAT address goes to the tunnel. */
+    if (is_tailnet_peer(dst_hbo))
         return NULL;
 
-    for (struct netif *n = netif_list; n; n = n->next) {
-        if (netif_is_wg(n))
-            continue;
-        if (!netif_is_up(n) || !netif_is_link_up(n))
-            continue;
-        const ip4_addr_t *addr = netif_ip4_addr(n);
-        const ip4_addr_t *mask = netif_ip4_netmask(n);
-        if (addr == NULL || mask == NULL)
-            continue;
-        if (ip4_addr_isany_val(*addr) || ip4_addr_isany_val(*mask))
-            continue;
-        if (ip4_addr_netcmp(&dst, addr, mask)) {
-            if (why)
-                *why = "on-link on this interface, not a tailnet peer";
-            return n;
-        }
+    struct netif *onlink = find_onlink_netif(dst_hbo);
+    if (onlink) {
+        if (why)
+            *why = "on-link on this interface, not a tailnet peer";
+        return onlink;
     }
 
     struct netif *uplink = find_uplink_netif();
@@ -199,6 +261,35 @@ static struct netif *cgnat_local_exception(uint32_t dst_hbo, const char **why) {
         return uplink;
     }
     return NULL;
+}
+
+/* Fail closed: must a packet from an AP client to dst be dropped rather than
+ * leave through the uplink? The route hook can only prefer an interface.
+ * When the tunnel netif does not exist (before the control plane answered,
+ * during a reconnect) its choice falls through to the default route, which is
+ * the uplink, so __wrap_ip_napt_forward asks here before letting go. */
+static bool uplink_forbidden(uint32_t dst_hbo) {
+    if (!tailscale_enabled)
+        return false;
+
+    if (ip_in_cgnat(dst_hbo)) {
+        if (cgnat_local_exception(dst_hbo, NULL))
+            return false;
+        return true;
+    }
+
+    /* An accepted route that overlaps the uplink's own subnet is still the
+     * home network. */
+    if (find_accepted_route(dst_hbo))
+        return true;
+    if (tailscale_exit_node_ip == 0)
+        return false;
+    bool onlink = find_onlink_netif(dst_hbo) != NULL;
+    /* The same exceptions the hook makes: LAN bypass, and private addresses on
+     * the uplink's own subnet, which ip4_route() always delivered directly. */
+    if (ip_is_rfc1918(dst_hbo))
+        return !tailscale_lan_bypass && !onlink;
+    return !(tailscale_lan_bypass && onlink);
 }
 
 /* The default route as it stood immediately before we pointed it at the WG
@@ -300,12 +391,204 @@ static void supervisor_netifs_cb(void *ctx) {
 typedef struct {
     tailscale_accepted_route_t routes[TAILSCALE_ACCEPTED_ROUTES_MAX];
     int count;
+    bool routes_ok; /* replace the accepted-routes table */
+    uint32_t peer_ips[ROUTE_HOOK_MAX_PEER_IPS];
+    int peer_ip_count;
+    bool peers_ok; /* replace the peer snapshot */
 } supervisor_routes_t;
+
+/* What a pass of the supervisor may replace. A session is live once its
+ * microlink instance has applied a full netmap to the peer table (a new
+ * lifecycle generation is a new instance, which starts at zero). Before that, peers come
+ * from the NVS cache, which holds no routes, or not at all (the netmap of a
+ * reconnect can arrive with no peers yet), so an empty list or an empty route
+ * table only means "not known yet" and must not replace the last one. */
+static void routes_decide(supervisor_routes_t *s, bool live) {
+    s->routes_ok = live;
+    s->peers_ok = live || s->peer_ip_count > 0;
+}
 
 static void publish_routes_cb(void *ctx) {
     const supervisor_routes_t *state = ctx;
-    memcpy(tailscale_accepted_routes, state->routes, (size_t)state->count * sizeof state->routes[0]);
-    tailscale_accepted_routes_count = state->count;
+    if (state->routes_ok) {
+        memcpy(tailscale_accepted_routes, state->routes, (size_t)state->count * sizeof state->routes[0]);
+        tailscale_accepted_routes_count = state->count;
+    }
+    if (state->peers_ok) {
+        memcpy(s_peer_ips, state->peer_ips, (size_t)state->peer_ip_count * sizeof state->peer_ips[0]);
+        s_peer_ip_count = state->peer_ip_count;
+    }
+}
+
+/* Accepted routes across a cold boot. The peer cache in NVS holds no routes,
+ * so until the first live netmap the table would be empty and traffic to a
+ * peer's subnet would leave through the uplink. The last live table is kept
+ * in NVS and installed at boot; the first live netmap replaces it. Written
+ * only when it changes. */
+#define ACCEPTED_ROUTES_NVS_KEY "ts_acc_rts"
+
+/* What NVS holds. A count of -1 means a write or erase failed and the state
+ * is unknown: the supervisor tries again after SAVE_RETRY_MS. */
+static tailscale_accepted_route_t s_saved_routes[TAILSCALE_ACCEPTED_ROUTES_MAX];
+static int s_saved_count = 0;
+static TickType_t s_save_retry_at = 0;
+#define SAVE_RETRY_MS 60000
+static tailscale_accepted_route_t s_save_routes[TAILSCALE_ACCEPTED_ROUTES_MAX];
+static int s_save_count = 0;
+static volatile bool s_save_busy = false;
+/* Set by lwip_route_hook_forget_routes(): the table of the running instance
+ * belongs to an identity or key that is being replaced, so the only table to
+ * keep is none. Lifted by the first full netmap of a later lifecycle
+ * generation, which is the new identity's own table. */
+static volatile bool s_save_frozen = false;
+static volatile uint32_t s_frozen_generation = 0;
+
+/* Held across every NVS write of the table and the bookkeeping after it, so
+ * an erase cannot land between a save's write and its record, or before a
+ * save that was already queued. */
+static SemaphoreHandle_t save_lock(void) {
+    static StaticSemaphore_t buf;
+    static SemaphoreHandle_t lock;
+    if (!lock)
+        lock = xSemaphoreCreateMutexStatic(&buf); /* first call: init */
+    return lock;
+}
+
+/* One peer into the supervisor's snapshot: its tailnet address, and with
+ * accept-routes its subnet routes, each route once. */
+static void supervisor_add_peer(supervisor_routes_t *nr, uint32_t vpn_ip_hbo, const microlink_route_t *routes,
+                                int route_count) {
+    if (vpn_ip_hbo != 0 && nr->peer_ip_count < ROUTE_HOOK_MAX_PEER_IPS) {
+        uint32_t ip_nbo = lwip_htonl(vpn_ip_hbo);
+        bool dup = false;
+        for (int k = 0; k < nr->peer_ip_count && !dup; k++)
+            dup = nr->peer_ips[k] == ip_nbo;
+        if (!dup)
+            nr->peer_ips[nr->peer_ip_count++] = ip_nbo;
+    }
+    if (!tailscale_accept_routes)
+        return;
+    for (int r = 0; r < route_count && nr->count < TAILSCALE_ACCEPTED_ROUTES_MAX; r++) {
+        bool dup = false;
+        for (int k = 0; k < nr->count && !dup; k++) {
+            dup = nr->routes[k].network == routes[r].network && nr->routes[k].prefix_len == routes[r].prefix_len;
+        }
+        if (dup)
+            continue;
+        nr->routes[nr->count].network = routes[r].network;
+        nr->routes[nr->count].prefix_len = routes[r].prefix_len;
+        nr->count++;
+    }
+}
+
+static bool routes_equal(const tailscale_accepted_route_t *a, int na, const tailscale_accepted_route_t *b, int nb) {
+    if (na != nb)
+        return false;
+    for (int i = 0; i < na; i++) {
+        if (a[i].network != b[i].network || a[i].prefix_len != b[i].prefix_len)
+            return false;
+    }
+    return true;
+}
+
+/* Caller holds save_lock(). An empty table erases the key. */
+static void write_saved_routes(const tailscale_accepted_route_t *routes, int count) {
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = count > 0 ? nvs_set_blob(h, ACCEPTED_ROUTES_NVS_KEY, routes, (size_t)count * sizeof routes[0])
+                        : nvs_erase_key(h, ACCEPTED_ROUTES_NVS_KEY);
+        if (err == ESP_ERR_NVS_NOT_FOUND)
+            err = ESP_OK;
+        if (err == ESP_OK)
+            err = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (err == ESP_OK) {
+        if (count > 0)
+            memcpy(s_saved_routes, routes, (size_t)count * sizeof routes[0]);
+        s_saved_count = count;
+    } else {
+        ESP_LOGW(TAG, "saving accepted routes failed: %s", esp_err_to_name(err));
+        s_saved_count = -1;
+        s_save_retry_at = xTaskGetTickCount() + pdMS_TO_TICKS(SAVE_RETRY_MS);
+    }
+}
+
+/* NVS writes run on an internal-RAM stack: the supervisor's is in PSRAM. */
+static void save_routes_task(void *arg) {
+    (void)arg;
+    xSemaphoreTake(save_lock(), portMAX_DELAY);
+    /* A forget since this save was queued wins. */
+    write_saved_routes(s_save_routes, s_save_frozen ? 0 : s_save_count);
+    xSemaphoreGive(save_lock());
+    s_save_busy = false;
+    vTaskDelete(NULL);
+}
+
+static void save_routes_if_changed(const supervisor_routes_t *s) {
+    static const supervisor_routes_t none;
+    if (s_save_frozen)
+        s = &none;
+    if (s_save_busy || routes_equal(s->routes, s->count, s_saved_routes, s_saved_count))
+        return;
+    if (s_saved_count < 0 && (int32_t)(xTaskGetTickCount() - s_save_retry_at) < 0)
+        return;
+    memcpy(s_save_routes, s->routes, sizeof s_save_routes);
+    s_save_count = s->count;
+    s_save_busy = true;
+    /* 4096 B: nvs_commit plus the log chain on failure; the supervisor once
+     * overflowed 3072 B with less. */
+    if (xTaskCreate(save_routes_task, "rt_save", 4096, NULL, 3, NULL) != pdPASS) {
+        s_save_busy = false;
+    }
+}
+
+/* One pass of the supervisor: install what this snapshot may replace, and
+ * keep a live accepted-routes table for the next cold boot. Packet hooks run
+ * in TCP/IP context: entries and count are published there together, without
+ * depending on CONFIG_LWIP_TCPIP_CORE_LOCKING. */
+static void routes_publish(supervisor_routes_t *s, bool live) {
+    routes_decide(s, live);
+    tcpip_callback_wait(publish_routes_cb, s);
+    /* With accept-routes off the snapshot holds no routes: the saved table
+     * is erased, so a later boot does not hold routes nobody accepts. */
+    if (!tailscale_accept_routes) {
+        static const supervisor_routes_t none;
+        save_routes_if_changed(&none);
+    } else if (s->routes_ok) {
+        save_routes_if_changed(s);
+    }
+}
+
+static void load_saved_routes(void) {
+    static supervisor_routes_t boot; /* too big for app_main's stack frame */
+    memset(&boot, 0, sizeof boot);
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK)
+        return;
+    size_t len = sizeof boot.routes;
+    esp_err_t err = nvs_get_blob(h, ACCEPTED_ROUTES_NVS_KEY, boot.routes, &len);
+    nvs_close(h);
+    if (err != ESP_OK || len % sizeof boot.routes[0] != 0)
+        return;
+    boot.count = (int)(len / sizeof boot.routes[0]);
+    memcpy(s_saved_routes, boot.routes, sizeof s_saved_routes);
+    s_saved_count = boot.count;
+    boot.routes_ok = true; /* peers_ok stays false: the peer list is not touched */
+    tcpip_callback_wait(publish_routes_cb, &boot);
+    ESP_LOGI(TAG, "%d accepted route(s) from the last session held until the first netmap", boot.count);
+}
+
+void lwip_route_hook_forget_routes(void) {
+    s_frozen_generation = tailscale_lifecycle_generation();
+    __sync_synchronize();
+    s_save_frozen = true;
+    /* A save under way finishes first; one queued behind sees the freeze.
+     * A failed erase leaves the count at -1, and the supervisor erases again. */
+    xSemaphoreTake(save_lock(), portMAX_DELAY);
+    write_saved_routes(NULL, 0);
+    xSemaphoreGive(save_lock());
 }
 
 /* The library queues its PCB update rather than waiting for execution.
@@ -395,6 +678,10 @@ static void route_supervisor_task(void *arg)
                 /* Keep the WG session warm on the chosen exit node — without
                  * this its tailscaled lazy-trims us after ~4 minutes idle. */
                 keepalive_start(tailscale_exit_node_ip);
+            } else {
+                /* No tunnel: the pings would leave by the uplink and show the
+                 * exit node's tailnet address to its operator. */
+                keepalive_stop();
             }
         } else {
             /* Exit-node off. Undo our override exactly once, on the
@@ -439,23 +726,42 @@ static void route_supervisor_task(void *arg)
          * When tailscale_accept_routes=1 the route hook redirects any
          * destination matching one of these CIDRs into the WG tunnel — the
          * way `tailscale up --accept-routes` does on the official client. */
-        supervisor_routes_t new_routes = {0};
-        if (tailscale_accept_routes) {
-            microlink_t *ml = tailscale_get_microlink();
-            int peer_n = ml ? microlink_get_peer_count(ml) : 0;
-            for (int i = 0; i < peer_n && new_routes.count < TAILSCALE_ACCEPTED_ROUTES_MAX; i++) {
-                microlink_peer_info_t pi;
-                if (microlink_get_peer_info(ml, i, &pi) != ESP_OK) continue;
-                for (int r = 0; r < pi.subnet_route_count && new_routes.count < TAILSCALE_ACCEPTED_ROUTES_MAX; r++) {
-                    new_routes.routes[new_routes.count].network = pi.subnet_routes[r].network;
-                    new_routes.routes[new_routes.count].prefix_len = pi.subnet_routes[r].prefix_len;
-                    new_routes.count++;
-                }
-            }
+        static supervisor_routes_t new_routes; /* too big for this stack */
+        memset(&new_routes, 0, sizeof new_routes);
+        microlink_t *ml = tailscale_get_microlink();
+        /* Live once this session's microlink has applied a full netmap: the
+         * connected state is set when the MapRequest goes out, and until the
+         * netmap is in, the peers are the NVS cache, which holds no routes.
+         * Read before the peer table: wg_mgr counts a netmap after applying
+         * it, so the table read below already holds the one counted here. */
+        bool live = ml && microlink_netmaps_applied(ml) > 0;
+        __sync_synchronize();
+        if (live && s_save_frozen && generation != s_frozen_generation) {
+            s_save_frozen = false;
+            ESP_LOGI(TAG, "Saving accepted routes again: first netmap after the identity change");
         }
-        /* Packet hooks also run in TCP/IP context: publish entries/count
-         * together without depending on CONFIG_LWIP_TCPIP_CORE_LOCKING. */
-        tcpip_callback_wait(publish_routes_cb, &new_routes);
+        int peer_n = ml ? microlink_get_peer_count(ml) : 0;
+        for (int i = 0; i < peer_n; i++) {
+            microlink_peer_info_t pi;
+            if (microlink_get_peer_info(ml, i, &pi) != ESP_OK)
+                continue;
+            supervisor_add_peer(&new_routes, pi.vpn_ip, pi.subnet_routes, pi.subnet_route_count);
+        }
+        /* Parked peers: netmap members microlink keeps without a peer-table
+         * slot (the table is full). Their routes are accepted the same way,
+         * after the table's, so the table's own routes come first within
+         * the limit. Such a peer has no WireGuard entry: traffic for its
+         * routes reaches the tunnel netif, which finds no peer for it and
+         * drops it, or, while the tunnel is down, is refused at the uplink
+         * by uplink_forbidden(). It never takes the uplink. */
+        int parked_n = ml ? microlink_get_parked_peer_slots(ml) : 0;
+        for (int i = 0; i < parked_n; i++) {
+            microlink_parked_peer_info_t pk;
+            if (microlink_get_parked_peer_info(ml, i, &pk) != ESP_OK)
+                continue;
+            supervisor_add_peer(&new_routes, pk.vpn_ip, pk.subnet_routes, pk.subnet_route_count);
+        }
+        routes_publish(&new_routes, live);
         tailscale_lifecycle_release();
 
         vTaskDelay(pdMS_TO_TICKS(2000));
@@ -467,6 +773,8 @@ void lwip_route_hook_init(void)
     static bool started = false;
     if (started) return;
     started = true;
+    (void)save_lock();
+    load_saved_routes();
     /* Stack budget: ESP_LOGI uses a 256 B vsnprintf scratch, the peer
      * iteration parks a ~150 B microlink_peer_info_t on the stack, and
      * set_default_via_tcpip() crosses into the lwIP TCPIP context. The
@@ -789,10 +1097,17 @@ void route_explain(uint32_t src_hbo, uint32_t dst_hbo,
             return;
         }
         struct netif *wg = find_wg_netif();
-        name_netif(wg, out_netif, out_netif_size);
-        snprintf(out, out_size,
-                 "CGNAT (100.64.0.0/10) → WG tunnel (Phase 1.5c built-in)");
-        return;
+        if (wg) {
+            name_netif(wg, out_netif, out_netif_size);
+            snprintf(out, out_size, "CGNAT (100.64.0.0/10) → WG tunnel (Phase 1.5c built-in)");
+            return;
+        }
+        /* With Tailscale off, uplink_forbidden() lets it through: the
+         * router's own packet and that one go on as below. */
+        if (!src_is_self && tailscale_enabled) {
+            snprintf(out, out_size, "needs the tunnel, which is down → dropped");
+            return;
+        }
     }
 
     /* 1b. Accept-routes table lookup — only kicks in for FORWARDED
@@ -808,6 +1123,14 @@ void route_explain(uint32_t src_hbo, uint32_t dst_hbo,
             if ((dst_hbo & mask) ==
                 (tailscale_accepted_routes[i].network & mask)) {
                 struct netif *wg = find_wg_netif();
+                if (wg == NULL) {
+                    /* Same test as the forward path: with Tailscale off it
+                     * leaves by the default route, explained below. */
+                    if (!tailscale_enabled)
+                        break;
+                    snprintf(out, out_size, "needs the tunnel, which is down → dropped");
+                    return;
+                }
                 name_netif(wg, out_netif, out_netif_size);
                 uint32_t nw = tailscale_accepted_routes[i].network;
                 /* Resolve the advertising peer's hostname. */
@@ -824,6 +1147,28 @@ void route_explain(uint32_t src_hbo, uint32_t dst_hbo,
                                 short_peer_name(pi.hostname, peer_host,
                                                 sizeof(peer_host));
                                 goto found_peer;
+                            }
+                        }
+                    }
+                }
+                /* Not in the table: a parked peer has no tunnel slot, so the
+                 * tunnel drops it. */
+                if (ml) {
+                    int kn = microlink_get_parked_peer_slots(ml);
+                    for (int k = 0; k < kn; k++) {
+                        microlink_parked_peer_info_t pk;
+                        if (microlink_get_parked_peer_info(ml, k, &pk) != ESP_OK)
+                            continue;
+                        for (int r = 0; r < pk.subnet_route_count; r++) {
+                            if (pk.subnet_routes[r].network == nw && pk.subnet_routes[r].prefix_len == plen) {
+                                short_peer_name(pk.hostname, peer_host, sizeof(peer_host));
+                                snprintf(out, out_size,
+                                         "matches accepted route %lu.%lu.%lu.%lu/%u of %s, "
+                                         "which has no tunnel slot → dropped",
+                                         (unsigned long)((nw >> 24) & 0xFF), (unsigned long)((nw >> 16) & 0xFF),
+                                         (unsigned long)((nw >> 8) & 0xFF), (unsigned long)(nw & 0xFF), plen,
+                                         peer_host);
+                                return;
                             }
                         }
                     }
@@ -912,6 +1257,13 @@ void route_explain(uint32_t src_hbo, uint32_t dst_hbo,
                 }
             }
         }
+    }
+
+    /* 2d. The default route below is the uplink while there is no tunnel:
+     * __wrap_ip_napt_forward drops what may not go there. */
+    if (!src_is_self && netif_is_outside_tunnel(netif_default) && uplink_forbidden(dst_hbo)) {
+        snprintf(out, out_size, "needs the tunnel, which is down → dropped");
+        return;
     }
 
     /* 3. Fall through to subnet match + netif_default (mirrors what
@@ -1014,6 +1366,10 @@ err_t __wrap_ip_napt_forward(struct pbuf *p, struct ip_hdr *iphdr,
 {
     if (iphdr != NULL) {
         uint32_t dest_hbo = lwip_ntohl(iphdr->dest.addr);
+        /* Any error makes ip4_forward drop the packet. */
+        if (netif_is_ap(inp) && netif_is_outside_tunnel(outp) && uplink_forbidden(dest_hbo)) {
+            return ERR_RTE;
+        }
         if (ip_in_cgnat(dest_hbo) && IPH_PROTO(iphdr) == 6 /* IPPROTO_TCP */) {
             return ERR_OK;
         }

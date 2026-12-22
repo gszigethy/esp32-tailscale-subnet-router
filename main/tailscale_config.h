@@ -23,10 +23,16 @@ extern char* tailscale_advertise_routes; // Newline-separated CIDRs (e.g. "192.1
 extern int32_t tailscale_advertise_ap;   // 1 (default) = the AP subnet is advertised as a subnet route, computed live from the AP settings; 0 = only the listed routes
 extern int32_t
     tailscale_advertise_exit_node;       // 1 = offer this router as an exit node (see tailscale_exit_server_active)
+/* Build maximum of the peer table (microlink CONFIG_ML_MAX_PEERS). The
+ * runtime max_peers is clamped to it: microlink would cap it silently. */
+#include "sdkconfig.h"
+#define TAILSCALE_MAX_PEERS_LIMIT CONFIG_ML_MAX_PEERS
 extern int32_t tailscale_max_peers;      // Active WG tunnels (microlink default 16, range 1..64)
 extern uint32_t tailscale_exit_node_ip;  // VPN IP (host byte order) of selected exit node; 0 = none
-extern int32_t tailscale_netcheck_override;       // 1 = let netcheck override the chosen default region, 0 = always stay on default
-extern int32_t tailscale_netcheck_threshold_ms;   // Switch only when measured RTT beats default-region RTT by at least this many ms
+extern int32_t tailscale_netcheck_override; // 1 = the relay region is the one netcheck measures as fastest (replaces
+                                            // the chosen default too), 0 = always stay on default
+extern int32_t tailscale_netcheck_threshold_ms;   // After the first pick: leave the region in use only for one at least
+                                                  // this many ms AND a third faster
 extern int32_t tailscale_default_derp_region;     // User-selected home DERP region id (0 = unset → Frankfurt fallback)
 extern int32_t tailscale_lan_bypass;              // 1 = exit-node mode lets RFC1918 (private) traffic egress via STA directly; 0 = everything via tunnel
 extern int32_t tailscale_accept_routes;           // 1 = honour subnet routes that peers advertise via AllowedIPs (matching dst → WG tunnel)

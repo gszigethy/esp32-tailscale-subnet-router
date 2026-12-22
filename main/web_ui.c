@@ -814,6 +814,20 @@ static void save_str_if_present(const cJSON *obj, const char *json_key, const ch
     if (cJSON_IsString(v)) nvs_save_str(nvs_key, v->valuestring);
 }
 
+/* A different auth key may join another tailnet, so the routes saved from
+ * this one go. A settings backup always carries the key: restoring the same
+ * one keeps them. */
+static void forget_routes_if_new_auth_key(const cJSON *obj) {
+    const cJSON *v = cJSON_GetObjectItem(obj, "auth_key");
+    if (!cJSON_IsString(v))
+        return;
+    char *cur = nvs_param_get_str("ts_authkey");
+    bool same = strcmp(cur ? cur : "", v->valuestring) == 0;
+    free(cur);
+    if (!same)
+        lwip_route_hook_forget_routes();
+}
+
 static void save_int_if_present(const cJSON *obj, const char *json_key, const char *nvs_key)
 {
     const cJSON *v = cJSON_GetObjectItem(obj, json_key);
@@ -2718,6 +2732,7 @@ static esp_err_t tailscale_handler(httpd_req_t *req)
     if (tailscale_ipn_version)      cJSON_AddStringToObject(settings, "ipn_version",    tailscale_ipn_version);
     if (tailscale_advertise_routes) cJSON_AddStringToObject(settings, "advertise_routes", tailscale_advertise_routes);
     cJSON_AddNumberToObject(settings, "max_peers",               tailscale_max_peers);
+    cJSON_AddNumberToObject(settings, "max_peers_limit", TAILSCALE_MAX_PEERS_LIMIT);
     cJSON_AddNumberToObject(settings, "default_derp_region",     tailscale_default_derp_region);
     cJSON_AddBoolToObject  (settings, "netcheck_override",       tailscale_netcheck_override != 0);
     cJSON_AddNumberToObject(settings, "netcheck_threshold_ms",   tailscale_netcheck_threshold_ms);
@@ -2956,6 +2971,7 @@ static esp_err_t tailscale_save_handler(httpd_req_t *req)
         if (cJSON_IsBool(enabled)) {
             nvs_save_int("ts_enabled", cJSON_IsTrue(enabled) ? 1 : 0);
         }
+        forget_routes_if_new_auth_key(s);
         save_str_if_present(s, "auth_key",         "ts_authkey");
         save_str_if_present(s, "hostname",         "ts_hostname");
         save_str_if_present(s, "login_server",     "ts_login");
@@ -3004,7 +3020,14 @@ static esp_err_t tailscale_save_handler(httpd_req_t *req)
         #undef _TS_REFRESH_STR
         #undef _TS_REFRESH_BOOL
         #undef _TS_REFRESH_NUM
-        save_int_if_present(s, "max_peers",        "ts_maxpeers");
+        /* Store the value the peer table will actually use (1..build max). */
+        if (cJSON_IsNumber(cJSON_GetObjectItem(s, "max_peers"))) {
+            if (tailscale_max_peers < 1)
+                tailscale_max_peers = 1;
+            if (tailscale_max_peers > TAILSCALE_MAX_PEERS_LIMIT)
+                tailscale_max_peers = TAILSCALE_MAX_PEERS_LIMIT;
+            nvs_save_int("ts_maxpeers", tailscale_max_peers);
+        }
         save_int_if_present(s, "default_derp_region",   "ts_def_derp");
         save_int_if_present(s, "netcheck_threshold_ms", "ts_nc_thr");
 
@@ -3104,6 +3127,7 @@ static esp_err_t tailscale_reset_identity_handler(httpd_req_t *req)
 {
     if (require_auth(req) != ESP_OK) return ESP_FAIL;
     esp_err_t err = microlink_factory_reset();
+    lwip_route_hook_forget_routes();
     httpd_resp_set_type(req, "application/json");
     if (err != ESP_OK) {
         char resp[64];
@@ -4273,6 +4297,7 @@ static esp_err_t system_secrets_post_handler(httpd_req_t *req)
         return ESP_FAIL;
     }
 
+    forget_routes_if_new_auth_key(root);
     save_str_if_present(root, "auth_key",    "ts_authkey");
     save_str_if_present(root, "ap_password", "ap_passwd");
 
