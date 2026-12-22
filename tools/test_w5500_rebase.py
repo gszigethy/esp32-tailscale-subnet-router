@@ -163,6 +163,126 @@ int main(void) {
 ''')
 
 
+def test_fail_closed() -> None:
+    """An exit node, tailnet addresses and accepted routes never leave by an
+    uplink while the tunnel is down, wired or WiFi (GHSA-gr8g-6947-48rm)."""
+    source = (ROOT / "main/lwip_route_hook.c").read_text()
+    helpers = "\n".join(function(source, signature) for signature in [
+        "static inline bool ip_in_cgnat(",
+        "static inline bool ip_is_rfc1918(",
+        "static inline bool netif_is_wg(",
+        "static struct netif *find_wg_netif(void)",
+        "static inline bool netif_is_ap(",
+        "static inline bool netif_is_outside_tunnel(",
+        "static inline bool netif_is_uplink(",
+        "static struct netif *find_uplink_netif(void)",
+        "static struct netif *find_onlink_netif(",
+        "static bool is_tailnet_peer(",
+        "static const tailscale_accepted_route_t *find_accepted_route(",
+        "static struct netif *cgnat_local_exception(",
+        "static bool uplink_forbidden(",
+        "err_t __wrap_ip_napt_forward(",
+    ])
+    compile_run("fail_closed", r'''
+#include <arpa/inet.h>
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint8_t u8_t;
+typedef int err_t;
+#define ERR_OK 0
+#define ERR_RTE (-4)
+#define lwip_htonl htonl
+#define lwip_ntohl ntohl
+#define TAILSCALE_CGNAT_NET 0x64400000UL
+#define TAILSCALE_CGNAT_MASK 0xFFC00000UL
+#define DNS_MAX_SERVERS 1
+typedef struct { uint32_t addr; } ip4_addr_t;
+typedef ip4_addr_t ip_addr_t;
+struct dhcp { ip_addr_t server_ip_addr; };
+struct netif { struct netif *next; char name[2]; ip4_addr_t ip, mask; bool up, link; u8_t napt; struct dhcp *dhcp; };
+struct pbuf { int unused; };
+struct ip_hdr { ip4_addr_t dest; u8_t proto; };
+#define IPH_PROTO(h) ((h)->proto)
+#define netif_ip4_addr(n) (&(n)->ip)
+#define netif_ip4_netmask(n) (&(n)->mask)
+#define netif_is_up(n) ((n)->up)
+#define netif_is_link_up(n) ((n)->link)
+#define netif_dhcp_data(n) ((n)->dhcp)
+#define ip4_addr_isany_val(a) ((a).addr == 0)
+#define ip_addr_isany_val(a) ((a).addr == 0)
+#define ip_addr_isany(a) ((a)->addr == 0)
+#define ip4_addr_get_u32(a) ((a)->addr)
+#define ip_2_ip4(a) (a)
+#define IP_IS_V4(a) ((a) != NULL)
+typedef struct { uint32_t network; uint8_t prefix_len; } tailscale_accepted_route_t;
+static tailscale_accepted_route_t tailscale_accepted_routes[4];
+static int tailscale_accepted_routes_count, tailscale_accept_routes;
+static int tailscale_enabled = 1, tailscale_lan_bypass = 1, tailscale_snat_subnet_routes;
+static uint32_t tailscale_exit_node_ip, s_peer_ips[4];
+static int s_peer_ip_count, forwarded;
+struct netif *netif_list, *netif_default;
+static ip_addr_t resolver;
+static const ip_addr_t *dns_getserver(u8_t i) { (void)i; return &resolver; }
+static bool microlink_wg_has_peer_ip(struct netif *wg, uint32_t ip) { (void)wg; (void)ip; return false; }
+static bool tailscale_exit_server_active(void) { return false; }
+static err_t __real_ip_napt_forward(struct pbuf *p, struct ip_hdr *h, struct netif *i, struct netif *o) {
+    (void)p; (void)h; (void)i; (void)o; forwarded++; return ERR_OK;
+}
+''' + helpers + r'''
+static ip4_addr_t ip(const char *s) { ip4_addr_t a = { inet_addr(s) }; return a; }
+static struct netif ap = { .name = {'a', 'p'}, .up = true, .link = true };
+static struct netif eth = { .name = {'e', 'n'}, .up = true, .link = true };
+static struct netif sta = { .name = {'s', 't'}, .up = true, .link = true };
+static bool drops(struct netif *in, struct netif *out, const char *dst) {
+    struct ip_hdr h = { ip(dst), 17 };
+    return __wrap_ip_napt_forward(NULL, &h, in, out) == ERR_RTE;
+}
+static void check(struct netif *up) {
+    tailscale_exit_node_ip = 0; tailscale_accept_routes = 0; s_peer_ip_count = 0;
+    assert(!drops(&ap, up, "8.8.8.8"));           /* no exit node: plain NAT router */
+    assert(drops(&ap, up, "100.100.1.1"));        /* tailnet address */
+    resolver = ip("100.100.1.1");
+    assert(!drops(&ap, up, "100.100.1.1"));       /* the uplink's own resolver */
+    s_peer_ips[0] = resolver.addr; s_peer_ip_count = 1;
+    assert(drops(&ap, up, "100.100.1.1"));        /* a known peer wins */
+    resolver.addr = 0;
+    tailscale_accept_routes = 1; tailscale_accepted_routes_count = 1;
+    tailscale_accepted_routes[0].network = 0x0A090000UL; tailscale_accepted_routes[0].prefix_len = 16;
+    assert(drops(&ap, up, "10.9.1.1"));
+    assert(!drops(&ap, up, "10.8.1.1"));
+    tailscale_exit_node_ip = 0x64400001UL;
+    assert(drops(&ap, up, "8.8.8.8"));
+    assert(!drops(&ap, up, "192.168.1.20"));      /* LAN bypass */
+    tailscale_lan_bypass = 0;
+    assert(!drops(&ap, up, "192.168.1.20"));      /* the uplink's own subnet */
+    assert(drops(&ap, up, "172.16.0.1"));
+    tailscale_lan_bypass = 1;
+    up->link = false;
+    assert(drops(&ap, up, "8.8.8.8"));            /* whatever the link state */
+    up->link = true;
+    tailscale_enabled = 0;
+    assert(!drops(&ap, up, "8.8.8.8"));
+    tailscale_enabled = 1;
+}
+int main(void) {
+    ap.ip = ip("192.168.4.1"); ap.mask = ip("255.255.255.0");
+    eth.ip = sta.ip = ip("192.168.1.10"); eth.mask = sta.mask = ip("255.255.255.0");
+    ap.next = &eth; netif_list = &ap; netif_default = &eth; check(&eth);
+    ap.next = &sta; netif_default = &sta; check(&sta);
+    ap.next = &eth; eth.next = &sta; netif_default = &eth; check(&eth); check(&sta);
+    struct netif wg = { .name = {'w', 'g'}, .ip = ip("100.64.0.9"), .up = true, .link = true };
+    assert(!drops(&ap, &wg, "8.8.8.8"));          /* the tunnel itself is allowed */
+    assert(forwarded > 0);
+    puts("PASS: fail closed on Ethernet and WiFi uplinks while the tunnel is down");
+    return 0;
+}
+''')
+
+
 if __name__ == "__main__":
     test_routes()
     test_dns()
+    test_fail_closed()
