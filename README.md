@@ -19,7 +19,7 @@
 
 ---
 
-> **Status — early access (`v0.1.45`).** Runs daily on the reference
+> **Status — early access (`v0.1.55`).** Runs daily on the reference
 > ESP32-S3 hardware and the core paths (WiFi NAT, Tailscale subnet
 > routing, DERP fallback, exit nodes, firewall) are exercised
 > continuously. Treat it as a capable hobby build, not a hardened
@@ -453,15 +453,20 @@ key); disable it for the tailnet or pre-authorize the node.
 - **Exit node fails closed.** By design — when a selected exit node is
   unreachable, AP-client internet traffic stops rather than leaking to
   the local uplink. Clear the exit node to restore direct internet.
+  The one exception is the page of a hotel-style Wi-Fi sign-in, while you
+  sign in: see [Wi-Fi sign-in](docs/CONFIGURATION.md#network--wi-fi-sign-in-hotels-airports).
 - **Tailnet lock unsupported.** Headscale over HTTPS needs a public-CA
   certificate (self-signed is rejected).
-- **No post-quantum key exchange.** Tailscale 1.106 and later add an
-  ML-KEM-768 step to the handshake between two clients that both support
-  it. This firmware does not, so its tunnels use the standard WireGuard
-  handshake; current clients choose that for it on their own. With
-  Headscale this needs version 0.29.8 or later on the server: older
-  versions tell 1.106+ clients that every peer supports the new step,
-  and those clients then cannot connect to this device.
+- **Post-quantum key exchange is experimental and off by default.**
+  Tailscale 1.106 and later add an ML-KEM-768 step to the handshake
+  between two clients that both support it. With **Post-quantum hybrid
+  handshake** turned on (Tailscale settings) this firmware does the same
+  with every peer on 1.106 or later, and keeps the standard WireGuard
+  handshake with older peers. Turned off, all its tunnels use the
+  standard handshake; current clients choose that for it on their own.
+  With Headscale either way needs version 0.29.8 or later on the server:
+  older versions tell 1.106+ clients that every peer supports the new
+  step, and those clients then cannot connect to this device.
 - **2.4 GHz only**, single AP subnet.
 
 ## Telemetry
@@ -480,7 +485,7 @@ This is the *entire* payload — nothing else leaves the device:
 ```json
 {
   "dh": "a1b2c3d4e5f6071839",
-  "v":  "0.1.45",
+  "v":  "0.1.55",
   "bd": "2026-09-16",
   "et": "heartbeat",
   "bc": 276,
@@ -502,7 +507,7 @@ This is the *entire* payload — nothing else leaves the device:
 | Field | Meaning | Example |
 |---|---|---|
 | `dh` | anonymous device ID — 16-hex `SHA-256(WiFi MAC + fixed salt)` plus a 2-hex integrity check (18 hex total). One-way; it can't be turned back into your MAC | `a1b2c3d4e5f6071839` |
-| `v`  | firmware version | `0.1.45` |
+| `v`  | firmware version | `0.1.55` |
 | `bd` | firmware build date | `2026-09-16` |
 | `et` | event type — `boot`, `heartbeat`, or a crash report | `heartbeat` |
 | `bc` | total boot count | `276` |

@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.55+W5500] - 2027-01-01
+
+### Fork changes
+- Based on upstream v0.1.46 to v0.1.55 (see their entries below). The main points: with an exit node, AP clients' DNS queries go through the tunnel; every subnet route of a peer is reachable, not only the first; WireGuard encryption takes half the time; peers in another relay region can be reached from this side; an expired node key is replaced without a factory reset; the remote console is gone, which frees about 9 KB of internal RAM.
+- New upstream options, both off by default: the post-quantum hybrid handshake and the sign-in page support for hotel networks.
+- **The sign-in page support works on the Ethernet uplink too.** Upstream checks the Wi-Fi uplink only. Here the check, the resolver asked for the page's names and the opening for AP clients follow the uplink in use, also after a failover. A standby Wi-Fi that keeps retrying does not close an open sign-in window.
+- The DNS relay keeps using the resolver of the uplink in use, Ethernet or Wi-Fi, when no exit node is set.
+- **The local WireGuard UDP port changes** (upstream 0.1.51): it is now taken from the MAC address, 49152 to 65535, and no longer 51820. A port-forward for 51820 made by hand has to be changed.
+- microlink fork (`gszigethy/microlink` b8f5056) merges upstream f7b57b9 on top of the idle-traffic changes. The idle-peer rule, the held first packet and the Ethernet uplink address are unchanged. Its Noise host test compiles again.
+- Host tests for the sign-in exception on both uplinks and for the uplink change rule.
+- Released straight to the stable channel, without a beta.
+
+### Validation
+- On a device (ESP32-S3, W5500 wired uplink): update by upload from 0.1.41+W5500, settings and tailnet identity kept, tunnel up 17 s after the restart, page loads through the tunnel at the same speed as before, the first packet after more than 4 idle minutes answered, and the sign-in page support on Ethernet with a simulated page (found, opened, closed again once online).
+- The firmware builds; the host tests, static analysis and the microlink handshake, ML-KEM and Noise tests pass.
+- Not tested on a device: an exit node with AP clients (DNS through the tunnel), failover between Ethernet and Wi-Fi, the post-quantum handshake, and replacing an expired node key.
+
 ## [0.1.45+W5500] - 2026-12-22
 
 ### Security
@@ -149,6 +166,92 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Validation
 - Prerelease; device confirmation of OTA, wired uplink, tunnel, and exit-node hosting is required before stable promotion.
+
+## [0.1.55] — 2026-12-31
+
+### Fixed
+- **The hybrid handshake no longer uses up PSRAM.** With the post-quantum switch on, every handshake that the other side started left 1184 bytes allocated, about 1.2 KB every two minutes per hybrid peer. After several days the PSRAM would have run out. Affects 0.1.52 to 0.1.54, only with the switch on.
+- **Single-core chips no longer stop at start (microlink).** Three tasks were pinned to core 1, which does not exist on the ESP32-C3 or C6. They run on core 0 there. Nothing changes on the ESP32-S3. Not tested on a single-core board (#34).
+
+### Added
+- **Build option for the tunnel task stacks in PSRAM (microlink, off by default).** `ML_TASK_STACKS_IN_PSRAM` moves the stacks of the five tunnel tasks to PSRAM, which frees about 47 KB of internal RAM. This firmware is built with it off. Contributed by NHKirst (#34).
+
+### Changed
+- **The microlink README says what is tested.** Boards without PSRAM are listed as a known limit: the map buffers do not fit into internal RAM there (#34).
+
+## [0.1.54] — 2026-12-28
+
+### Fixed
+- **The SD recorder no longer deletes the log it is writing.** The file number was kept only in the settings, so after a factory reset, or with a card that came from another board, new files got lower numbers than the ones on a full card and were removed as the "oldest" right after they were created; the status page kept counting bytes while the file was already gone. The recorder now continues after the highest number on the card and never removes the file it is writing (#31, reported by NHKirst).
+
+### Added
+- **Low internal RAM is visible.** The `SNAP` line of the SD log also shows the largest free block of internal RAM (`idram=free/min/blk`), and the log warns before the tunnel starts if that block is smaller than the 12 KB a tunnel task needs. A fragmented heap could refuse a task with plenty of memory free in total, and nothing pointed at memory (#32).
+- **Warning for the hybrid handshake without PSRAM.** With the post-quantum switch on and no PSRAM on the board, the log and the Tailscale page say that it takes about 4 KB more internal RAM and is untested there (#32).
+
+## [0.1.53] — 2026-12-25
+
+### Fixed
+- **An expired node key no longer needs a factory reset.** When the key expired, the router offered the same key again on every attempt, also after a new auth key had been entered; only a factory reset got it back. It now replaces the key and registers the new one with the stored auth key, as the official client does, and comes back as the same device with its address and approved routes. If the stored auth key is no longer valid, the log says so, and entering a new one is enough.
+- **Expiry is noticed while running.** The router used to stay "connected" with its peers already gone. It now sees the expiry from the control server's clock and registers again within about a minute; the tunnel restarts with the new key, the device does not reboot.
+
+## [0.1.52] — 2026-12-25
+
+### Added
+- **Post-quantum hybrid handshake (experimental, off by default).** Tailscale 1.106 adds an ML-KEM-768 key exchange to the WireGuard handshake between two clients that both support it. With **Post-quantum hybrid handshake** turned on (Tailscale settings) the router does the same with every peer on 1.106 or later, and keeps the standard handshake with older peers. A handshake takes 40–60 ms on the ESP32-S3 in place of about 33 ms, and about 19 KB of memory while it runs. As in the official client there is no fallback: the two ends decide from what the control server says about each other. Headscale needs 0.29.8 or later. Takes effect after a restart. (#23)
+
+### Fixed
+- **Wi-Fi sign-in: a sign-in page that moves to another port is noticed.** The router followed the portal's redirects once. When a later page of the chain moved, for example from port 2050 to 2060, the old port stayed in the list and the page did not load, not even in a new sign-in window. The redirects are now followed on every check while no window is open, and the ports of a chain read to its end replace the old ones. (#30, thanks @tburman)
+
+## [0.1.51] — 2026-12-24
+
+### Fixed
+- **Two devices behind the same NAT no longer collide on one UDP port.** Every router used local port 51820 for WireGuard. A home router keeps that port on the outside for one device only, so a second router, or an ESPHome device with the Tailscale component, could report a symmetric NAT and fall back to the relay. The port is now taken from the MAC address (49152–65535): different per device, the same after every restart. A port-forward for 51820 made by hand no longer matches.
+
+## [0.1.50] — 2026-12-24
+
+### Fixed
+- **Connections the router starts to a peer in another relay region now work** (#24). A relay region only forwards to clients connected to it, and the router kept one relay connection, to its own region. It now opens a second one to the peer's region when it has to send there, and closes it after 60 seconds without use. While that connection is open it costs about 2 KB of internal RAM.
+- The NAT type is measured again after a reconnect or a change of the public address. It used to keep the first network's answer after roaming to another uplink.
+
+## [0.1.49] — 2026-12-23
+
+### Added
+- **`tools/preseed.py`** (#22): builds a firmware image with Wi-Fi, auth key, hostname, routes and AP settings in place, so a router joins the tailnet on its first boot without setup. See *Preseeding* in `docs/CONFIGURATION.md`.
+- **Sign-in pages on hotel and airport Wi-Fi** (#26, by tburman in #28). Off by default (Network → Wi-Fi sign-in). When on, the router checks over plain HTTP whether the uplink's network answers with a sign-in page instead of the internet, and the Status page then shows a **Sign in** button. For up to 10 minutes, or until the internet works, AP clients can reach that page outside the tunnel. With an exit node set nothing else of theirs gets out: only TCP to ports 80, 443 and the port of the page's own address if that is 1024 or higher, and only to the addresses that the uplink's resolver gave for the page's host names. The DNS relay asks that resolver about those names only; all other lookups stay in the tunnel. The names and ports are fixed when the sign-in starts and shown next to the button. Hosts come from the redirects the router can read; more can be added by hand. Tailnet peers always keep the tunnel, and so do accepted routes, except for a page on the uplink's own subnet.
+
+### Fixed
+- **A symmetric NAT could be reported as a normal one.** The check needs the answers of two STUN servers; if the probe to the second one was lost, the router compared the first server with itself. It now waits for the second server's own answer and repeats the probe.
+
+## [0.1.48] — 2026-12-23
+
+### Changed
+- **WireGuard encryption takes half the time** (microlink #5, by tburman). ChaCha20 and Poly1305 were rewritten in C to work on 32-bit words: a 1424-byte packet took 436 µs on an ESP32-S3 and takes 328 µs with that. A further rework of Poly1305, still in C, brings it to 275 µs, and a ChaCha20 block in assembly for the ESP32-S3 (microlink #7, by tburman) to 222 µs: half of what it was. On a link where the CPU is the limit this is an estimated 18% more throughput.
+
+### Fixed
+- **Uploading firmware over WiFi no longer stops with "recv failed" when the connection stalls.** Erasing the update partition can stall WiFi for seconds, and the sender's TCP then backs off past the web server's receive timeout. One timeout ended the upload; it now waits through up to six in a row.
+- A failed write of the peer cache is tried again with the next save; it used to wait for the next change of a peer.
+
+## [0.1.47] — 2026-12-23
+
+### Changed
+- **Less work per WireGuard packet** (microlink #4 and #6, by tburman). A burst of received packets is read without a `select()` call per packet, and the WireGuard task wakes for the next packet instead of sleeping a fixed 10 ms. On a link where the CPU is the limit this raises throughput; on the test link here, which is limited elsewhere, there was no measurable change.
+- **The microlink fork also builds under ESP-IDF 6.1** (mbedTLS 4). The control channel uses the ChaCha20-Poly1305 that WireGuard already carries, the relay's TLS takes its random numbers from the stack on mbedTLS 4, and the WireGuard device is no longer kept in a field of the network interface that ESP-IDF 6.1 writes to. This firmware stays on ESP-IDF 5.5; nothing changes for it.
+
+### Removed
+- **The remote console** (#27, reported by tburman). Nothing in the firmware could turn it on, yet it reserved an 8 KB buffer in internal RAM and intercepted every `printf`. Free internal RAM with the tunnel up went from 39 KB to 48 KB on the reference router.
+
+### Fixed
+- A peer that stops advertising its subnet routes is now logged; before, its allowed ranges changed without a line in the log.
+
+## [0.1.46] — 2026-12-22
+
+### Security
+- **With an exit node, AP clients' DNS queries go through the tunnel.** The DNS relay asked the uplink's resolver, with the tunnel up or down, so the network the exit node is meant to hide from saw every name the clients looked up (the known limitation of 0.1.45). With an exit node set, the relay now asks the configured upstream, or 1.1.1.1 when there is none, through the tunnel, and while the tunnel is down only names still in the relay's cache are answered. With the relay off, clients get 1.1.1.1 from DHCP instead of the uplink's resolver, unless "DNS served to AP clients" is set. Names that only the uplink's network knows no longer resolve with an exit node. A private address on the uplink's own network, or any private address with the LAN bypass on, is still asked directly when it is entered as the upstream. The router's own lookups use the uplink's resolver as before.
+
+### Fixed
+- **Every subnet route of a peer is reachable, not only the first.** The WireGuard layer kept two address ranges per peer: its own address and one more. A second subnet of the same router was dropped, and an exit node's subnets were all dropped, because its default route took the second place. It now keeps 10, enough for the 8 routes read per peer. A route a peer stops advertising is also removed while running; it used to stay until the next start.
+- **The DNS relay no longer passes on an answer to another question.** An upstream answer that came after the 3.5 s timeout was given to the next query, and stored in the cache under that query's name. The relay now checks the sender, the transaction id and the question, and drops what does not match. Answers up to 1232 bytes are passed on (1024 before); a larger one is marked as truncated instead of being cut.
+- **The beta channel keeps finding updates as the release notes grow.** It read the last 10 releases, 104 KB of a 128 KB buffer; it now reads 5.
 
 ## [0.1.45] — 2026-12-22
 

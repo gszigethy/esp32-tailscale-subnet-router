@@ -180,7 +180,11 @@ def test_fail_closed() -> None:
         "static bool is_tailnet_peer(",
         "static const tailscale_accepted_route_t *find_accepted_route(",
         "static struct netif *cgnat_local_exception(",
+        "static bool is_ap_client(",
+        "static struct netif *portal_uplink(",
+        "static struct netif *portal_netif(",
         "static bool uplink_forbidden(",
+        "static bool portal_packet(",
         "err_t __wrap_ip_napt_forward(",
     ])
     compile_run("fail_closed", r'''
@@ -191,6 +195,7 @@ def test_fail_closed() -> None:
 #include <stdio.h>
 #include <string.h>
 typedef uint8_t u8_t;
+typedef uint16_t u16_t;
 typedef int err_t;
 #define ERR_OK 0
 #define ERR_RTE (-4)
@@ -203,8 +208,19 @@ typedef struct { uint32_t addr; } ip4_addr_t;
 typedef ip4_addr_t ip_addr_t;
 struct dhcp { ip_addr_t server_ip_addr; };
 struct netif { struct netif *next; char name[2]; ip4_addr_t ip, mask; bool up, link; u8_t napt; struct dhcp *dhcp; };
-struct pbuf { int unused; };
-struct ip_hdr { ip4_addr_t dest; u8_t proto; };
+struct pbuf { u16_t len; };
+struct ip_hdr { ip4_addr_t src, dest; u8_t proto; u16_t offset; };
+#define IPH_HL_BYTES(h) ((u16_t)sizeof *(h))
+#define IPH_OFFSET(h) ((h)->offset)
+#define IP_OFFMASK 0x1fffU
+#define PP_HTONS(x) htons(x)
+typedef struct { struct netif *impl; } esp_netif_t;
+static esp_netif_t esp_default;
+static esp_netif_t *esp_netif_get_default_netif(void) { return &esp_default; }
+static void *esp_netif_get_netif_impl(esp_netif_t *e) { return e->impl; }
+static uint32_t portal_ip;   /* 0 = no sign-in window */
+static bool captive_portal_allows(uint32_t dst) { return portal_ip && dst == portal_ip; }
+static bool captive_portal_allows_port(uint16_t port) { return port == 80 || port == 443 || port == 2050; }
 #define IPH_PROTO(h) ((h)->proto)
 #define netif_ip4_addr(n) (&(n)->ip)
 #define netif_ip4_netmask(n) (&(n)->mask)
@@ -237,7 +253,7 @@ static struct netif ap = { .name = {'a', 'p'}, .up = true, .link = true };
 static struct netif eth = { .name = {'e', 'n'}, .up = true, .link = true };
 static struct netif sta = { .name = {'s', 't'}, .up = true, .link = true };
 static bool drops(struct netif *in, struct netif *out, const char *dst) {
-    struct ip_hdr h = { ip(dst), 17 };
+    struct ip_hdr h = { .src = ip("192.168.4.2"), .dest = ip(dst), .proto = 17 };
     return __wrap_ip_napt_forward(NULL, &h, in, out) == ERR_RTE;
 }
 static void check(struct netif *up) {
@@ -267,6 +283,31 @@ static void check(struct netif *up) {
     assert(!drops(&ap, up, "8.8.8.8"));
     tailscale_enabled = 1;
 }
+static bool web_drops(struct netif *out, const char *dst, u8_t proto, u16_t port, u16_t offset) {
+    struct { struct ip_hdr h; uint8_t l4[4]; } k = {
+        .h = { .src = ip("192.168.4.2"), .dest = ip(dst), .proto = proto, .offset = htons(offset) },
+        .l4 = { 0xC0, 0, (uint8_t)(port >> 8), (uint8_t)port } };
+    struct pbuf p = { sizeof k };
+    return __wrap_ip_napt_forward(&p, &k.h, &ap, out) == ERR_RTE;
+}
+/* The sign-in page is open to web traffic on the uplink in use only. */
+static void check_portal(struct netif *used, struct netif *standby) {
+    esp_default.impl = used;
+    tailscale_exit_node_ip = 0x64400001UL; tailscale_lan_bypass = 0; tailscale_accept_routes = 0;
+    portal_ip = 0;
+    assert(web_drops(used, "203.0.113.5", 6, 443, 0));     /* no window */
+    portal_ip = ip("203.0.113.5").addr;
+    assert(!web_drops(used, "203.0.113.5", 6, 443, 0));
+    assert(!web_drops(used, "203.0.113.5", 6, 2050, 0));
+    assert(web_drops(used, "203.0.113.5", 6, 22, 0));      /* not a web port */
+    assert(web_drops(used, "203.0.113.5", 17, 443, 0));    /* not TCP */
+    assert(web_drops(used, "203.0.113.5", 6, 443, 1));     /* later fragment */
+    assert(web_drops(used, "203.0.113.6", 6, 443, 0));     /* another address */
+    assert(web_drops(standby, "203.0.113.5", 6, 443, 0));
+    esp_default.impl = NULL;
+    assert(web_drops(used, "203.0.113.5", 6, 443, 0));     /* no uplink in use */
+    portal_ip = 0; tailscale_lan_bypass = 1;
+}
 int main(void) {
     ap.ip = ip("192.168.4.1"); ap.mask = ip("255.255.255.0");
     eth.ip = sta.ip = ip("192.168.1.10"); eth.mask = sta.mask = ip("255.255.255.0");
@@ -275,8 +316,39 @@ int main(void) {
     ap.next = &eth; eth.next = &sta; netif_default = &eth; check(&eth); check(&sta);
     struct netif wg = { .name = {'w', 'g'}, .ip = ip("100.64.0.9"), .up = true, .link = true };
     assert(!drops(&ap, &wg, "8.8.8.8"));          /* the tunnel itself is allowed */
+    sta.ip = ip("192.168.2.10"); wg.next = &ap; netif_list = &wg; netif_default = &wg;
+    check_portal(&eth, &sta);
+    check_portal(&sta, &eth);                     /* after an Ethernet -> WiFi failover */
     assert(forwarded > 0);
     puts("PASS: fail closed on Ethernet and WiFi uplinks while the tunnel is down");
+    puts("PASS: sign-in page reachable on the uplink in use only");
+    return 0;
+}
+''')
+
+
+def test_captive_uplink() -> None:
+    """A standby WiFi that keeps retrying does not restart the sign-in check."""
+    source = (ROOT / "main/main.c").read_text()
+    compile_run("captive_uplink", r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdio.h>
+static int eth_connect, sta_connect, calls;
+static bool last_up;
+static void captive_portal_uplink(bool up) { calls++; last_up = up; }
+''' + function(source, "static void captive_uplink_changed(bool got_ip)") + r'''
+int main(void) {
+    captive_uplink_changed(false); assert(calls == 0);                         /* WiFi retry, no uplink */
+    sta_connect = 1; captive_uplink_changed(true); assert(calls == 1 && last_up);
+    eth_connect = 1; captive_uplink_changed(true); assert(calls == 2 && last_up);
+    captive_uplink_changed(false); assert(calls == 2);                         /* same-address renewal */
+    sta_connect = 0; captive_uplink_changed(false); assert(calls == 2);        /* standby WiFi lost */
+    captive_uplink_changed(false); assert(calls == 2);                         /* and retrying */
+    sta_connect = 1; captive_uplink_changed(false); assert(calls == 2);        /* standby WiFi back */
+    eth_connect = 0; captive_uplink_changed(false); assert(calls == 3 && last_up);   /* failover */
+    sta_connect = 0; captive_uplink_changed(false); assert(calls == 4 && !last_up);
+    puts("PASS: sign-in check follows the uplink in use");
     return 0;
 }
 ''')
@@ -286,3 +358,4 @@ if __name__ == "__main__":
     test_routes()
     test_dns()
     test_fail_closed()
+    test_captive_uplink()

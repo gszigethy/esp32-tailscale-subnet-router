@@ -7,22 +7,25 @@
  * struct; no internal NVS bridging needed.
  */
 
-#include <string.h>
-#include <stdio.h>
-#include <time.h>
-#include <arpa/inet.h>
-#include <stdlib.h>
-#include "lwip/ip4_addr.h"
-#include "esp_log.h"
 #include "esp_err.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_mac.h"
+#include "esp_psram.h"
+#include "esp_sntp.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "lwip/ip4_addr.h"
 #include "microlink.h"
+#include "nvs_params.h"
 #include "sdlog.h"
 #include "tailscale_config.h"
-#include "nvs_params.h"
-#include "esp_sntp.h"
+#include <arpa/inet.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
 
 /* Local helper: load a string from NVS, defaulting to an empty heap
  * buffer when the key isn't there. Other modules assume non-NULL. */
@@ -54,10 +57,16 @@ int32_t tailscale_netcheck_threshold_ms =
     10; /* default: 10 ms, the official client's value (was 100 while this also gated the first pick — a node whose
            closest region was under 100 ms faster than the Frankfurt default never left it). Only decides later switches
            now: at least this much AND a third faster. NVS ts_nc_thr overrides. */
-int32_t tailscale_default_derp_region = 0;        /* 0 = unset → Frankfurt fallback in microlink */
-int32_t tailscale_lan_bypass = 1;                  /* 1 = exit-node lets LAN egress via STA, like tailscale --exit-node-allow-lan-access */
-int32_t tailscale_accept_routes = 0;               /* 0 = default; 1 = honour subnet routes advertised by peers (tailscale --accept-routes) */
-int32_t tailscale_snat_subnet_routes = 0;          /* 0 = default OFF; 1 = SNAT tunnel→STA forwarded subnet-route/exit-node-server traffic to our STA IP (tailscale --snat-subnet-routes), so upstream hosts can reply without a route back to the tailnet */
+int32_t tailscale_default_derp_region = 0; /* 0 = unset → Frankfurt fallback in microlink */
+int32_t tailscale_pq_hybrid = 0; /* 1 = hybrid post-quantum handshake (ML-KEM-768) with peers that support it; announces
+                                    capability version 152. Experimental, default off. */
+int32_t tailscale_lan_bypass =
+    1; /* 1 = exit-node lets LAN egress via STA, like tailscale --exit-node-allow-lan-access */
+int32_t tailscale_accept_routes =
+    0; /* 0 = default; 1 = honour subnet routes advertised by peers (tailscale --accept-routes) */
+int32_t tailscale_snat_subnet_routes =
+    0; /* 0 = default OFF; 1 = SNAT tunnel→STA forwarded subnet-route/exit-node-server traffic to our STA IP (tailscale
+          --snat-subnet-routes), so upstream hosts can reply without a route back to the tailnet */
 
 /* Accepted-routes table — rebuilt by route_supervisor_task. Stored in host
  * byte order to match the route-hook arithmetic. */
@@ -179,6 +188,9 @@ void tailscale_init(void)
     }
     if (nvs_param_get_int("ts_def_derp", &v) == ESP_OK && v >= 0 && v <= 65535) {
         tailscale_default_derp_region = v;
+    }
+    if (nvs_param_get_int("ts_pq_hyb", &v) == ESP_OK) {
+        tailscale_pq_hybrid = (v ? 1 : 0);
     }
     if (nvs_param_get_int("ts_lan_bp", &v) == ESP_OK) {
         tailscale_lan_bypass = (v ? 1 : 0);
@@ -352,8 +364,23 @@ const char *tailscale_advertise_routes_effective(void)
     return buf[0] ? buf : NULL;
 }
 
-static esp_err_t tailscale_connect_locked(void)
-{
+void tailscale_connect_task(void *pvParameters);
+
+/* Largest stack a microlink task asks for (coord; wg_mgr with the hybrid handshake). */
+#define TAILSCALE_MIN_INTERNAL_BLOCK (12 * 1024)
+
+/* microlink replaced the node key because the old one expired, and the running
+ * tunnel still holds the old key: restart the instance (stop, destroy, init,
+ * start), which loads the new key and registers with it. Called from
+ * microlink's coordination task, so the restart is handed to the connect task. */
+static void on_microlink_restart_needed(struct microlink_s *ml, void *user_data) {
+    (void)ml;
+    (void)user_data;
+    ESP_LOGW(TAG, "Node key replaced after expiry - restarting the tunnel with the new key");
+    xTaskCreate(tailscale_connect_task, "ts_connect", 4096, NULL, 5, NULL);
+}
+
+static esp_err_t tailscale_connect_locked(void) {
     /* A generation, rather than an address, detects allocator reuse after
      * reconnect. Readers hold the lifecycle mutex when inspecting it. */
     ++s_life_generation;
@@ -386,6 +413,16 @@ static esp_err_t tailscale_connect_locked(void)
         microlink_destroy(old);
     }
 
+    /* Local UDP port of WireGuard/DISCO, from the MAC address: devices behind
+     * one NAT must not share it (the NAT keeps a source port for one of them
+     * only), and it stays the same across restarts. Same rule as in
+     * esphome-tailscale. */
+    uint8_t wg_mac[6] = {0};
+    esp_read_mac(wg_mac, ESP_MAC_WIFI_STA);
+    uint32_t wg_h = 2166136261u;
+    for (int i = 0; i < 6; i++)
+        wg_h = (wg_h ^ wg_mac[i]) * 16777619u;
+
     microlink_config_t cfg = {
         .auth_key = tailscale_auth_key,
         .device_name = (tailscale_hostname && tailscale_hostname[0]) ? tailscale_hostname : NULL,
@@ -393,6 +430,7 @@ static esp_err_t tailscale_connect_locked(void)
         .enable_stun = true,
         .enable_disco = true,
         .max_peers = (uint8_t)tailscale_max_peers,
+        .wg_port = (uint16_t)(49152 + wg_h % 16384),
         .wifi_tx_power_dbm = 0,
         .priority_peer_ip = 0,
         .exit_node_ip = tailscale_exit_node_ip,
@@ -412,6 +450,7 @@ static esp_err_t tailscale_connect_locked(void)
         .advertise_routes = tailscale_compose_routes(), /* W5500 fork: + ETH/STA auto-routes */
         .peer_api_port = tailscale_exit_server_active() ? TAILSCALE_PEERAPI_PORT : 0,
         .netcheck_override_enabled = (tailscale_netcheck_override != 0),
+        .pq_hybrid_enabled = (tailscale_pq_hybrid != 0),
         .netcheck_override_threshold_ms = (uint32_t)tailscale_netcheck_threshold_ms,
         .preferred_derp_region = (uint16_t)tailscale_default_derp_region,
     };
@@ -421,10 +460,27 @@ static esp_err_t tailscale_connect_locked(void)
         ESP_LOGE(TAG, "microlink_init failed");
         return ESP_FAIL;
     }
+    microlink_set_restart_callback(s_microlink, on_microlink_restart_needed, NULL);
 
     /* Hand the SD flight-recorder the handle so its SNAP line can sample
      * task states + DERP heartbeat age — the wedge-catching signals. */
     sdlog_set_microlink(s_microlink);
+
+    /* The tunnel tasks take their stacks from internal RAM, each in one piece
+     * (up to 12 KB). Say so when that will not fit: the failure itself only
+     * reports that a task could not be created. */
+    size_t int_blk = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    if (int_blk < TAILSCALE_MIN_INTERNAL_BLOCK) {
+        ESP_LOGW(TAG,
+                 "Low internal RAM: largest free block is %u bytes (%u free in total); "
+                 "the tunnel tasks need up to %u in one piece and may fail to start",
+                 (unsigned)int_blk, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)TAILSCALE_MIN_INTERNAL_BLOCK);
+    }
+    if (tailscale_pq_hybrid && esp_psram_get_size() == 0) {
+        ESP_LOGW(TAG, "Post-quantum hybrid handshake is on, but this board has no PSRAM: "
+                      "it takes about 4 KB more internal RAM and is untested without PSRAM");
+    }
 
     esp_err_t err = microlink_start(s_microlink);
     if (err != ESP_OK) {

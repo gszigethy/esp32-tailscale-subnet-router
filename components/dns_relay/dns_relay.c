@@ -18,29 +18,30 @@
 
 #include "dns_relay.h"
 
-#include <string.h>
+#include <ctype.h>
 #include <errno.h>
+#include <string.h>
 
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include "freertos/idf_additions.h"   /* xTaskCreateWithCaps — PSRAM stacks */
-#include "freertos/queue.h"
-#include "freertos/semphr.h"
-#include "lwip/sockets.h"
-#include "lwip/inet.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_netif.h"
-#include "esp_heap_caps.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h" /* xTaskCreateWithCaps — PSRAM stacks */
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "lwip/inet.h"
+#include "lwip/sockets.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 
-#define DNS_RELAY_PORT          53
-#define DNS_RELAY_BUF_SIZE      1024     /* RFC 1035 §2.3.4: 512 udp, EDNS0 lifts it; 1024 ceiling. */
+#define DNS_RELAY_PORT 53
+#define DNS_RELAY_BUF_SIZE 1232 /* The EDNS0 size resolvers settle on (no IP fragments). */
 #define DNS_RELAY_UP_TIMEOUT_MS 3500
-#define DNS_RELAY_BOOT_DELAY_MS 3000     /* Settle window before the first bind attempt. */
-#define DNS_RELAY_TX_RETRIES    4        /* upstream sendto ENOMEM: retry, don't drop the query */
-#define DNS_RELAY_TX_RETRY_MS   5        /* per-retry backoff; WiFi TX buffers free within a few ms */
+#define DNS_RELAY_BOOT_DELAY_MS 3000 /* Settle window before the first bind attempt. */
+#define DNS_RELAY_TX_RETRIES 4       /* upstream sendto ENOMEM: retry, don't drop the query */
+#define DNS_RELAY_TX_RETRY_MS 5      /* per-retry backoff; WiFi TX buffers free within a few ms */
 
 /* PSRAM-backed stacks (see xTaskCreateWithCaps below), so generous sizing is
  * cheap. Bumped 2026-06-10: at INFO verbosity (SD recorder sd_level=3) the
@@ -48,24 +49,25 @@
  * listener stack at boot -> "stack overflow in task dns_relay" PANIC -> boot
  * loop. The recorder's INFO option is user-selectable and must not be able to
  * crash these tasks. */
-#define DNS_LISTENER_STACK      8192
-#define DNS_WORKER_STACK        8192
-#define DNS_RELAY_TASK_PRIO     4
-#define DNS_WORKER_COUNT        2
-#define DNS_WORK_QUEUE_DEPTH    8
+#define DNS_LISTENER_STACK 8192
+#define DNS_WORKER_STACK 8192
+#define DNS_RELAY_TASK_PRIO 4
+#define DNS_WORKER_COUNT 2
+#define DNS_WORK_QUEUE_DEPTH 8
 
-/* SPIRAM direct-mapped response cache. 256 entries * ~1.3 KB ~= 330 KB SPIRAM. */
-#define DNS_CACHE_ENTRIES       256
-#define DNS_CACHE_KEY_MAX       256      /* DNS question section ceiling (qname<=255 + qtype/qclass) */
-#define DNS_CACHE_TTL_MIN_S     10
-#define DNS_CACHE_TTL_MAX_S     3600
-#define DNS_CACHE_TTL_NEG_S     15       /* empty / NXDOMAIN brief negative cache */
+/* SPIRAM direct-mapped response cache. 256 entries * ~1.5 KB ~= 380 KB SPIRAM. */
+#define DNS_CACHE_ENTRIES 256
+#define DNS_CACHE_KEY_MAX 256 /* DNS question section ceiling (qname<=255 + qtype/qclass) */
+#define DNS_CACHE_TTL_MIN_S 10
+#define DNS_CACHE_TTL_MAX_S 3600
+#define DNS_CACHE_TTL_NEG_S 15 /* empty / NXDOMAIN brief negative cache */
+#define PORTAL_TTL_MAX_S 30    /* what clients may cache of a sign-in page */
 
-#define DNS_RELAY_NVS_NS        "tsr"
-#define KEY_ENABLED             "dns_relay_en"
-#define KEY_UPSTREAM            "dns_relay_up"
+#define DNS_RELAY_NVS_NS "tsr"
+#define KEY_ENABLED "dns_relay_en"
+#define KEY_UPSTREAM "dns_relay_up"
 
-#define DEFAULT_FALLBACK_UPSTREAM 0x01010101UL  /* 1.1.1.1, network order written below. */
+#define DEFAULT_FALLBACK_UPSTREAM 0x01010101UL /* 1.1.1.1, network order written below. */
 
 static const char *TAG = "dns_relay";
 
@@ -91,43 +93,72 @@ static void notify_state(bool healthy)
 /* ---- listener -> worker hand-off: a pointer queue; items live in SPIRAM ---- */
 typedef struct {
     struct sockaddr_in client;
-    socklen_t          client_len;
-    int                qlen;
-    uint8_t            q[DNS_RELAY_BUF_SIZE];
+    socklen_t client_len;
+    int qlen;
+    uint32_t cache_gen; /* s_cache_gen when the query left */
+    uint8_t q[DNS_RELAY_BUF_SIZE];
 } dns_work_t;
 static QueueHandle_t s_workq = NULL;
 
 /* ---- SPIRAM direct-mapped response cache ---- */
 typedef struct {
-    int64_t  expiry_us;                 /* esp_timer_get_time() deadline; 0 = empty slot */
+    int64_t expiry_us; /* esp_timer_get_time() deadline; 0 = empty slot */
     uint16_t key_len;
     uint16_t resp_len;
-    uint8_t  key[DNS_CACHE_KEY_MAX];    /* question section (from offset 12): qname+qtype+qclass */
-    uint8_t  resp[DNS_RELAY_BUF_SIZE];  /* full upstream response */
+    uint8_t key[DNS_CACHE_KEY_MAX];   /* question section (from offset 12): qname+qtype+qclass */
+    uint8_t resp[DNS_RELAY_BUF_SIZE]; /* full upstream response */
 } dns_cache_entry_t;
-static dns_cache_entry_t *s_cache = NULL;       /* SPIRAM */
-static SemaphoreHandle_t  s_cache_mtx = NULL;
+static dns_cache_entry_t *s_cache = NULL; /* SPIRAM */
+static SemaphoreHandle_t s_cache_mtx = NULL;
+static volatile uint32_t s_cache_gen = 0; /* counts flushes; written under s_cache_mtx */
 
 /* Diagnostics counters. Unlocked: a torn increment only skews a stat by one,
  * which is irrelevant — the cache *data* is what the mutex protects. */
 static volatile uint32_t st_queries, st_hits, st_misses, st_inserts, st_evictions;
 
-/* Resolve the live upstream IP every forward. Priority: explicit override,
- * then the physical default uplink's DNS, then 1.1.1.1. The ESP-NETIF
- * default tracks Ethernet/STA promotion independently of the WG default. */
-static uint32_t pick_upstream(void)
-{
-    if (s_upstream_nbo) return s_upstream_nbo;
+static const dns_relay_tunnel_t *s_tunnel = NULL;
+void dns_relay_set_tunnel(const dns_relay_tunnel_t *t) { s_tunnel = t; }
+
+static const dns_relay_portal_t *s_portal = NULL;
+void dns_relay_set_portal(const dns_relay_portal_t *p) { s_portal = p; }
+
+uint32_t dns_relay_tunnel_upstream(void) {
+    if (!s_tunnel || !s_tunnel->in_use())
+        return 0;
+    return s_upstream_nbo ? s_upstream_nbo : PP_HTONL(DEFAULT_FALLBACK_UPSTREAM);
+}
+
+/* The ESP-NETIF default follows Ethernet/STA promotion, independently of the
+ * WG default route. The AP is never an uplink. */
+esp_netif_t *dns_relay_uplink_netif(void) {
     esp_netif_t *uplink = esp_netif_get_default_netif();
     esp_netif_ip_info_t ip = {0};
-    if (uplink && esp_netif_is_netif_up(uplink) && esp_netif_get_ip_info(uplink, &ip) == ESP_OK && ip.ip.addr) {
-        esp_netif_dns_info_t info = {0};
-        if (esp_netif_get_dns_info(uplink, ESP_NETIF_DNS_MAIN, &info) == ESP_OK) {
-            uint32_t a = info.ip.u_addr.ip4.addr;
-            if (a != 0) return a;
-        }
-    }
-    return PP_HTONL(DEFAULT_FALLBACK_UPSTREAM);
+    if (!uplink || uplink == esp_netif_get_handle_from_ifkey("WIFI_AP_DEF") || !esp_netif_is_netif_up(uplink) ||
+        esp_netif_get_ip_info(uplink, &ip) != ESP_OK || ip.ip.addr == 0)
+        return NULL;
+    return uplink;
+}
+
+/* The resolver the active uplink's DHCP server gave us, or 0. */
+static uint32_t uplink_resolver(void) {
+    esp_netif_t *uplink = dns_relay_uplink_netif();
+    esp_netif_dns_info_t info = {0};
+    if (uplink && esp_netif_get_dns_info(uplink, ESP_NETIF_DNS_MAIN, &info) == ESP_OK)
+        return info.ip.u_addr.ip4.addr;
+    return 0;
+}
+
+/* Resolve the live upstream IP every forward. Priority: explicit override,
+ * then the physical default uplink's DNS (not with an exit node), then
+ * 1.1.1.1. */
+static uint32_t pick_upstream(void) {
+    uint32_t tunnel = dns_relay_tunnel_upstream();
+    if (tunnel)
+        return tunnel;
+    if (s_upstream_nbo)
+        return s_upstream_nbo;
+    uint32_t learned = uplink_resolver();
+    return learned ? learned : PP_HTONL(DEFAULT_FALLBACK_UPSTREAM);
 }
 
 /* Open + bind the listening socket. Returns the fd or -1. */
@@ -167,28 +198,117 @@ static int open_listen_sock(void)
 /* Byte length of the question section starting at offset 12 (qname labels +
  * qtype + qclass), or 0 if malformed / oversized / not a single clean
  * question. Compression pointers are illegal in a question -> reject. */
-static int dns_question_len(const uint8_t *p, int len)
-{
-    if (len < 12 + 5) return 0;          /* header + at least root(1) + qtype/qclass(4) */
+static int dns_question_len(const uint8_t *p, int len) {
+    if (len < 12 + 5)
+        return 0; /* header + at least root(1) + qtype/qclass(4) */
     int i = 12;
-    while (i < len) {
+    for (;;) {
+        if (i >= len)
+            return 0; /* cut off before the root label */
         uint8_t c = p[i];
-        if (c == 0) { i += 1 + 4; break; }   /* root label terminator + qtype + qclass */
-        if (c & 0xC0) return 0;              /* compression / reserved in a question */
+        if (c == 0) {
+            i += 1 + 4;
+            break;
+        } /* root label terminator + qtype + qclass */
+        if (c & 0xC0)
+            return 0; /* compression / reserved in a question */
         i += 1 + c;
     }
-    if (i > len) return 0;
+    if (i > len)
+        return 0;
     int qlen = i - 12;
     return (qlen >= 5 && qlen <= DNS_CACHE_KEY_MAX) ? qlen : 0;
 }
 
+/* Is r the answer to the query q? Same transaction id, and the same question
+ * when both carry one (names compare without regard to case). An answer that
+ * comes after the timeout stays in the worker's socket: without this check it
+ * was sent to the next client, and cached under the next question. */
+static bool dns_answers(const uint8_t *q, int qlen, const uint8_t *r, int rlen) {
+    if (qlen < 12 || rlen < 12)
+        return false;
+    if (q[0] != r[0] || q[1] != r[1] || !(r[2] & 0x80))
+        return false;
+    int kl = dns_question_len(q, qlen);
+    if (kl == 0 || ((r[4] << 8) | r[5]) == 0)
+        return true; /* some errors omit the question */
+    if (dns_question_len(r, rlen) != kl)
+        return false;
+    for (int i = 0; i < kl - 4; i++) {
+        if (tolower(q[12 + i]) != tolower(r[12 + i]))
+            return false;
+    }
+    return memcmp(q + 12 + kl - 4, r + 12 + kl - 4, 4) == 0; /* type and class */
+}
+
 /* Cacheable standard query? QR=0, opcode=0, QDCOUNT==1. */
-static bool dns_is_std_query(const uint8_t *p, int len)
-{
-    if (len < 12) return false;
-    if (p[2] & 0x80) return false;             /* QR=1 => a response, not a query */
-    if ((p[2] >> 3) & 0x0F) return false;      /* opcode != 0 (QUERY) */
-    return ((p[4] << 8) | p[5]) == 1;          /* QDCOUNT == 1 */
+static bool dns_is_std_query(const uint8_t *p, int len) {
+    if (len < 12)
+        return false;
+    if (p[2] & 0x80)
+        return false; /* QR=1 => a response, not a query */
+    if ((p[2] >> 3) & 0x0F)
+        return false;                 /* opcode != 0 (QUERY) */
+    return ((p[4] << 8) | p[5]) == 1; /* QDCOUNT == 1 */
+}
+
+/* The question's name as text, e.g. "wifi.example.com". False when there is no
+ * clean question, or a label holds a character that would read as something
+ * else in text. */
+static bool dns_question_name(const uint8_t *p, int len, char *out, int out_size) {
+    if (!dns_is_std_query(p, len) || dns_question_len(p, len) == 0)
+        return false;
+    int n = 0;
+    for (int i = 12; p[i]; i += 1 + p[i]) {
+        if (n + 1 + p[i] >= out_size)
+            return false;
+        if (n)
+            out[n++] = '.';
+        for (int k = 1; k <= p[i]; k++) {
+            uint8_t ch = p[i + k];
+            if (ch <= 0x20 || ch >= 0x7F || ch == '.' || ch == ',')
+                return false;
+            out[n++] = (char)ch;
+        }
+    }
+    out[n] = '\0';
+    return n > 0;
+}
+
+/* Is this query about the sign-in page? If so, name receives what it asks. */
+static bool is_portal_query(const uint8_t *q, int qlen, char *name, int name_size) {
+    return s_portal && dns_question_name(q, qlen, name, name_size) && s_portal->is_portal(name);
+}
+
+/* Report every A record of a portal answer, and cap its TTL: the address is
+ * forgotten when the sign-in window closes, so a client that signs in again
+ * has to come back and ask. qlen as for dns_resp_ttl(). */
+static void portal_learn(const char *name, uint8_t *p, int len, int qlen) {
+    int an = (p[6] << 8) | p[7];
+    int i = 12 + qlen;
+    for (int a = 0; a < an && i < len; a++) {
+        while (i < len && p[i] && (p[i] & 0xC0) != 0xC0)
+            i += 1 + p[i];
+        i += (i < len && p[i]) ? 2 : 1; /* pointer, or the root label */
+        if (i + 10 > len)
+            return;
+        int type = (p[i] << 8) | p[i + 1], class = (p[i + 2] << 8) | p[i + 3];
+        int rdlen = (p[i + 8] << 8) | p[i + 9];
+        i += 10;
+        if (i + rdlen > len)
+            return;
+        if (type == 1 && class == 1 && rdlen == 4) {
+            uint8_t *ttl = p + i - 6;
+            if (ttl[0] || ttl[1] || ttl[2] || ttl[3] > PORTAL_TTL_MAX_S) {
+                ttl[0] = ttl[1] = ttl[2] = 0;
+                ttl[3] = PORTAL_TTL_MAX_S;
+            }
+            uint32_t ip_nbo;
+            memcpy(&ip_nbo, p + i, 4);
+            s_portal->learned(name, ip_nbo);
+        }
+        i += rdlen;
+    }
 }
 
 /* Cache TTL for a response: min TTL across the answer RRs, clamped. Returns 0
@@ -252,59 +372,137 @@ static bool cache_get(const uint8_t *q, int key_len, uint8_t *out, int *out_len)
     return hit;
 }
 
-static void cache_put(const uint8_t *q, int key_len,
-                      const uint8_t *resp, int resp_len, uint32_t ttl_s)
-{
-    if (!s_cache || !s_cache_mtx) return;
-    if (key_len <= 0 || key_len > DNS_CACHE_KEY_MAX) return;
-    if (resp_len <= 0 || resp_len > DNS_RELAY_BUF_SIZE) return;
+static void cache_put(const uint8_t *q, int key_len, const uint8_t *resp, int resp_len, uint32_t ttl_s, uint32_t gen) {
+    if (!s_cache || !s_cache_mtx)
+        return;
+    if (key_len <= 0 || key_len > DNS_CACHE_KEY_MAX)
+        return;
+    if (resp_len <= 0 || resp_len > DNS_RELAY_BUF_SIZE)
+        return;
     uint32_t slot = fnv1a(q + 12, key_len) % DNS_CACHE_ENTRIES;
     xSemaphoreTake(s_cache_mtx, portMAX_DELAY);
+    if (gen != s_cache_gen) { /* asked before a flush: as stale as what it dropped */
+        xSemaphoreGive(s_cache_mtx);
+        return;
+    }
     dns_cache_entry_t *e = &s_cache[slot];
-    bool was_other = (e->expiry_us != 0 &&
-                      !(e->key_len == key_len && memcmp(e->key, q + 12, key_len) == 0));
+    bool was_other = (e->expiry_us != 0 && !(e->key_len == key_len && memcmp(e->key, q + 12, key_len) == 0));
     e->expiry_us = esp_timer_get_time() + (int64_t)ttl_s * 1000000;
-    e->key_len   = (uint16_t)key_len;
+    e->key_len = (uint16_t)key_len;
     memcpy(e->key, q + 12, key_len);
-    e->resp_len  = (uint16_t)resp_len;
+    e->resp_len = (uint16_t)resp_len;
     memcpy(e->resp, resp, resp_len);
     xSemaphoreGive(s_cache_mtx);
     st_inserts++;
-    if (was_other) st_evictions++;
+    if (was_other)
+        st_evictions++;
+}
+
+void dns_relay_flush_cache(void) {
+    if (!s_cache || !s_cache_mtx)
+        return;
+    xSemaphoreTake(s_cache_mtx, portMAX_DELAY);
+    s_cache_gen++;
+    for (int i = 0; i < DNS_CACHE_ENTRIES; i++)
+        s_cache[i].expiry_us = 0;
+    xSemaphoreGive(s_cache_mtx);
 }
 
 /* ───────────────────── Worker pool ───────────────────── */
 
+/* Send the answer to the client, and cache it if asked to and cacheable. One that
+ * did not fit (rlen above DNS_RELAY_BUF_SIZE) goes out as header and question
+ * with the TC bit, so the client knows at once that it is incomplete. */
+static void deliver(const dns_work_t *w, uint8_t *r, int rlen, bool cacheable) {
+    bool cut = rlen > DNS_RELAY_BUF_SIZE;
+    if (cut) {
+        r[2] |= 0x02;        /* TC */
+        memset(r + 6, 0, 6); /* no answer, authority or additional records */
+        rlen = 12 + dns_question_len(r, DNS_RELAY_BUF_SIZE);
+        if (rlen == 12)
+            r[4] = r[5] = 0;
+    }
+    int ls = s_listen_sock; /* listener-owned; bound to AP:53 */
+    if (ls >= 0) {
+        sendto(ls, r, rlen, 0, (const struct sockaddr *)&w->client, w->client_len);
+    }
+    int kl = cacheable && !cut && dns_is_std_query(w->q, w->qlen) ? dns_question_len(w->q, w->qlen) : 0;
+    if (kl > 0) {
+        uint32_t ttl = dns_resp_ttl(r, rlen, kl);
+        if (ttl)
+            cache_put(w->q, kl, r, rlen, ttl, w->cache_gen);
+    }
+}
+
+/* Keep a socket on the active uplink whatever the routing table says. */
+static bool bind_to_uplink(int s) {
+    struct ifreq ifr = {0};
+    esp_netif_t *uplink = dns_relay_uplink_netif();
+    return uplink && esp_netif_get_netif_impl_name(uplink, ifr.ifr_name) == ESP_OK &&
+           setsockopt(s, SOL_SOCKET, SO_BINDTODEVICE, &ifr, sizeof ifr) == 0;
+}
+
 /* Each worker owns one upstream UDP socket so concurrent in-flight queries
  * never cross responses. A send/recv hard error rebuilds just this socket. */
-static void worker_task(void *arg)
-{
+static void worker_task(void *arg) {
     (void)arg;
     int up = -1;
-    uint8_t *rbuf = heap_caps_malloc(DNS_RELAY_BUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!rbuf) rbuf = malloc(DNS_RELAY_BUF_SIZE);   /* SPIRAM preferred; fall back to internal */
-    if (!rbuf) { ESP_LOGE(TAG, "worker rbuf alloc failed"); vTaskDeleteWithCaps(NULL); return; }
+    bool up_portal = false; /* up is bound to the uplink */
+    char name[DNS_CACHE_KEY_MAX];
+    const int rsize = DNS_RELAY_BUF_SIZE + 1; /* one more, to see that an answer was cut */
+    uint8_t *rbuf = heap_caps_malloc(rsize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!rbuf)
+        rbuf = malloc(rsize); /* SPIRAM preferred; fall back to internal */
+    if (!rbuf) {
+        ESP_LOGE(TAG, "worker rbuf alloc failed");
+        vTaskDeleteWithCaps(NULL);
+        return;
+    }
 
     for (;;) {
         dns_work_t *w = NULL;
-        if (xQueueReceive(s_workq, &w, portMAX_DELAY) != pdTRUE || !w) continue;
+        if (xQueueReceive(s_workq, &w, portMAX_DELAY) != pdTRUE || !w)
+            continue;
 
-        if (up < 0) {
-            up = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-            if (up >= 0) {
-                struct timeval to = {
-                    .tv_sec  = DNS_RELAY_UP_TIMEOUT_MS / 1000,
-                    .tv_usec = (DNS_RELAY_UP_TIMEOUT_MS % 1000) * 1000,
-                };
-                setsockopt(up, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof(to));
+        w->cache_gen = s_cache_gen;
+        /* Read once: the path is chosen for this address. */
+        const bool portal = is_portal_query(w->q, w->qlen, name, sizeof name);
+        const uint32_t upstream = portal ? uplink_resolver() : pick_upstream();
+        if (upstream == 0) {
+            heap_caps_free(w);
+            continue;
+        }
+        if (!portal && s_tunnel && s_tunnel->in_use()) {
+            int n = s_tunnel->query(upstream, w->q, w->qlen, rbuf, rsize, DNS_RELAY_UP_TIMEOUT_MS);
+            if (n != DNS_RELAY_DIRECT) {
+                if (n > 0 && dns_answers(w->q, w->qlen, rbuf, n))
+                    deliver(w, rbuf, n, true);
+                heap_caps_free(w);
+                continue;
             }
         }
-        if (up < 0) { heap_caps_free(w); continue; }
+
+        if (up >= 0 && up_portal != portal) {
+            close(up);
+            up = -1;
+        }
+        if (up < 0) {
+            up = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            up_portal = portal;
+            if (up >= 0 && portal && !bind_to_uplink(up)) {
+                close(up);
+                up = -1;
+            }
+        }
+        if (up < 0) {
+            heap_caps_free(w);
+            continue;
+        }
 
         struct sockaddr_in up_addr = {
             .sin_family = AF_INET,
-            .sin_port   = htons(DNS_RELAY_PORT),
-            .sin_addr.s_addr = pick_upstream(),
+            .sin_port = htons(DNS_RELAY_PORT),
+            .sin_addr.s_addr = upstream,
         };
         int sent = -1;
         for (int attempt = 0; attempt < DNS_RELAY_TX_RETRIES; attempt++) {
@@ -325,24 +523,39 @@ static void worker_task(void *arg)
             heap_caps_free(w);
             continue;
         }
-        int rlen = recvfrom(up, rbuf, DNS_RELAY_BUF_SIZE, 0, NULL, NULL);
+        int rlen;
+        int64_t give_up_us = esp_timer_get_time() + (int64_t)DNS_RELAY_UP_TIMEOUT_MS * 1000;
+        for (;;) {
+            int64_t left_us = give_up_us - esp_timer_get_time();
+            if (left_us < 1000) {
+                rlen = -1;
+                errno = EAGAIN;
+                break;
+            }
+            struct timeval to = {.tv_sec = left_us / 1000000, .tv_usec = left_us % 1000000};
+            setsockopt(up, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof(to));
+            struct sockaddr_in from = {0};
+            socklen_t from_len = sizeof(from);
+            rlen = recvfrom(up, rbuf, rsize, 0, (struct sockaddr *)&from, &from_len);
+            if (rlen <= 0)
+                break;
+            if (from.sin_addr.s_addr == up_addr.sin_addr.s_addr && from.sin_port == up_addr.sin_port &&
+                dns_answers(w->q, w->qlen, rbuf, rlen))
+                break;
+            ESP_LOGD(TAG, "late or foreign answer dropped");
+        }
         if (rlen <= 0) {
-            if (errno != EAGAIN && errno != EWOULDBLOCK) { close(up); up = -1; }
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                close(up);
+                up = -1;
+            }
             heap_caps_free(w);
             continue;
         }
 
-        int ls = s_listen_sock;            /* listener-owned; bound to AP:53 */
-        if (ls >= 0) {
-            sendto(ls, rbuf, rlen, 0, (struct sockaddr *)&w->client, w->client_len);
-        }
-
-        /* Cache the answer if it's a cacheable standard query/response. */
-        int kl = dns_is_std_query(w->q, w->qlen) ? dns_question_len(w->q, w->qlen) : 0;
-        if (kl > 0) {
-            uint32_t ttl = dns_resp_ttl(rbuf, rlen, kl);
-            if (ttl) cache_put(w->q, kl, rbuf, rlen, ttl);
-        }
+        if (portal && rlen <= DNS_RELAY_BUF_SIZE)
+            portal_learn(name, rbuf, rlen, dns_question_len(rbuf, rlen));
+        deliver(w, rbuf, rlen, !portal);
         heap_caps_free(w);
     }
 }
@@ -354,7 +567,8 @@ static void listener_task(void *arg)
     (void)arg;
     int listen_sock = -1;
     uint8_t qbuf[DNS_RELAY_BUF_SIZE];
-    uint8_t cbuf[DNS_RELAY_BUF_SIZE];      /* cache-hit response scratch */
+    uint8_t cbuf[DNS_RELAY_BUF_SIZE]; /* cache-hit response scratch */
+    char name[DNS_CACHE_KEY_MAX];
 
     /* Settle delay before the first bind: the very first DNS relay we shipped
      * panicked at boot trying to bind 53/udp before WiFi drove lwIP. */
@@ -409,7 +623,7 @@ static void listener_task(void *arg)
 
         /* Cache fast-path: serve repeats straight from SPIRAM, no worker. */
         int kl = dns_is_std_query(qbuf, qlen) ? dns_question_len(qbuf, qlen) : 0;
-        if (kl > 0) {
+        if (kl > 0 && !is_portal_query(qbuf, qlen, name, sizeof name)) {
             int rl = 0;
             if (cache_get(qbuf, kl, cbuf, &rl)) {
                 st_hits++;

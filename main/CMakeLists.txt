@@ -48,12 +48,14 @@ idf_component_register(SRCS "main.c"
                             "reset_history.c"
                             "ota.c"
                             "eth_uplink.c"
+                            "captive_logic.c"
+                            "captive_portal.c"
                             "index_html_data.c"
                     PRIV_REQUIRES esp_wifi nvs_flash esp_event esp_netif esp_timer
                                   lwip microlink wpa_supplicant
                                   esp_http_client esp-tls mbedtls
                                   esp_http_server json esp_app_format
-                                  acl sdlog remote_console
+                                  acl sdlog
                                   web_password net_diag dhcpserver
                                   espcoredump dns_relay snmp_agent cli ddns
                                   app_update esp_https_ota
