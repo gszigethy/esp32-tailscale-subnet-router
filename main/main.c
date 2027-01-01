@@ -39,30 +39,30 @@
 #include "lwip/err.h"
 #include "lwip/sys.h"
 
+#include "acl.h"
+#include "captive_portal.h"
+#include "cli.h"
+#include "dhcp_reservations.h"
+#include "dns_relay.h"
+#include "esp_core_dump.h"
+#include "esp_eth.h" /* ETH_EVENT for the link-down failover handler */
+#include "esp_ota_ops.h"
+#include "eth_uplink.h"
+#include "lwip_route_hook.h"
+#include "mac_deny.h"
+#include "netif_hooks.h"
+#include "nvs.h"
+#include "nvs_params.h"
+#include "ota.h"
+#include "portmap.h"
+#include "reset_history.h"
+#include "sdlog.h"
+#include "snmp_agent.h"
 #include "tailscale_config.h"
 #include "tailscale_mtu.h"
 #include "telemetry.h"
-#include "lwip_route_hook.h"
 #include "web_ui.h"
-#include "acl.h"
-#include "netif_hooks.h"
-#include "sdlog.h"
-#include "remote_console.h"
-#include "nvs_params.h"
-#include "esp_core_dump.h"
-#include "nvs.h"
-#include "dns_relay.h"
-#include "snmp_agent.h"
 #include "wifi_networks.h"
-#include "dhcp_reservations.h"
-#include "portmap.h"
-#include "eth_uplink.h"
-#include "esp_eth.h"          /* ETH_EVENT for the link-down failover handler */
-#include "mac_deny.h"
-#include "reset_history.h"
-#include "ota.h"
-#include "cli.h"
-#include "esp_ota_ops.h"
 
 #include "ddns.h"
 
@@ -152,6 +152,18 @@ static void uplink_state_changed(void)
         last_eth = eth_connect;
         ddns_notify_uplink_changed(); /* failover: new uplink epoch, WAN-up check */
     }
+}
+
+/* Tell the captive-portal check about the uplink in use: leased Ethernet
+ * before leased STA. Only when that uplink changes or gets an address: a
+ * standby STA that keeps retrying must not close an open sign-in window. */
+static void captive_uplink_changed(bool got_ip) {
+    static int last_used = 0;
+    int used = eth_connect ? 2 : sta_connect ? 1 : 0;
+    if (used == last_used && !got_ip)
+        return;
+    last_used = used;
+    captive_portal_uplink(used != 0);
 }
 
 static bool ddns_uplink_up(void) { return ap_connect != 0; }
@@ -484,6 +496,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         bool sta_was_up = sta_connect;
         sta_connect = 0;
         uplink_state_changed();
+        captive_uplink_changed(false);
         if (sta_was_up)
             ap_refresh_uplink_dns();
         /* With ETH carrying the tunnel, a lost STA only matters if its subnet
@@ -519,7 +532,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         uplink_state_changed();
         /* Without a wired lease the STA is the uplink: take the default route
          * back from a manual ETH override that may still be in place. */
-        if (!eth_connect) default_route_to_sta();
+        if (!eth_connect)
+            default_route_to_sta();
+        captive_uplink_changed(!eth_connect);
 
         /* Single radio: the softAP always sits on the STA's channel -- the
          * WiFi driver moves it there itself whenever the STA (re)connects,
@@ -630,9 +645,10 @@ static void eth_uplink_went_down(const char *why)
     eth_connect = 0;
     uplink_state_changed();
     default_route_to_sta();
+    captive_uplink_changed(false);
     ap_refresh_uplink_dns();
     tailscale_kick();
-    portmap_install_all();   /* re-bind forwards to the remaining uplink */
+    portmap_install_all(); /* re-bind forwards to the remaining uplink */
 }
 
 static void eth_ip_event_handler(void *arg, esp_event_base_t event_base,
@@ -653,7 +669,9 @@ static void eth_ip_event_handler(void *arg, esp_event_base_t event_base,
          * is set, and avoids pointing the default route at an interface with
          * no IP during the boot window when the cable may not be connected. */
         esp_netif_t *eth = esp_netif_get_handle_from_ifkey("ETH_DEF");
-        if (eth) esp_netif_set_default_netif(eth);
+        if (eth)
+            esp_netif_set_default_netif(eth);
+        captive_uplink_changed(!eth_was_up || event->ip_changed);
 
         /* Cache ETH LAN CIDR for tailscale_compose_routes().
          * Only on ip_changed (first lease or address change) so stable
@@ -900,7 +918,7 @@ void softap_set_dns_addr(esp_netif_t *esp_netif_ap,esp_netif_t *esp_netif_sta)
      *   1. NVS "ap_dns" if the operator set a custom one (e.g. 1.1.1.1
      *      to bypass the upstream router's resolver).
      *   2. Otherwise mirror whatever the STA learned upstream, which is
-     *      what the AP DHCP server traditionally did.
+     *      what the AP DHCP server traditionally did. Not with an exit node.
      *   3. Final fallback 1.1.1.1 so clients never cache the AP IP as a
      *      "DNS server" by accident when neither STA nor override is set
      *      (boot-time window — the old repo had this constant, the new
@@ -927,7 +945,9 @@ void softap_set_dns_addr(esp_netif_t *esp_netif_ap,esp_netif_t *esp_netif_sta)
         }
         free(ap_dns_str);
     }
-    if (!used_override && esp_netif_sta) {
+    /* With an exit node the uplink's resolver is not handed out: queries to
+     * it would leave through the uplink. 1.1.1.1 goes through the tunnel. */
+    if (!used_override && esp_netif_sta && !lwip_route_hook_exit_node_in_use()) {
         esp_netif_get_dns_info(esp_netif_sta, ESP_NETIF_DNS_MAIN, &dns);
     }
     if (dns.ip.u_addr.ip4.addr == 0) {
@@ -990,6 +1010,12 @@ void app_main(void)
     /* AP-side DNS forwarder. Spawn early so the task is up by the time
      * wifi_init_softap publishes the AP IP — set_bind_addr triggers the
      * (re-)bind. Loads enable + upstream-override from NVS itself. */
+    static const dns_relay_tunnel_t dns_tunnel = {
+        .in_use = lwip_route_hook_exit_node_in_use,
+        .query = lwip_route_hook_dns_query,
+    };
+    dns_relay_set_tunnel(&dns_tunnel);
+    captive_portal_init(); /* off unless enabled in the web UI */
     dns_relay_init();
     dns_relay_set_state_cb(dns_relay_state_cb);
 
@@ -1130,11 +1156,6 @@ void app_main(void)
         }
         free(why);
     }
-
-    /* Remote TCP REPL on a configurable port (default 2323). Starts the
-     * listener only when previously enabled in NVS — disabled by default
-     * for security. Auth-gated by the shared web_password hash. */
-    remote_console_init();
 
     /* Initialize event group */
     s_wifi_event_group = xEventGroupCreate();

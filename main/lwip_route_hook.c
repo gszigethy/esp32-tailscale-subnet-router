@@ -21,8 +21,11 @@
  *
  * SPDX-License-Identifier: MIT
  */
+#include "captive_portal.h"
 #include "esp_heap_caps.h" /* MALLOC_CAP_SPIRAM */
 #include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_netif_net_stack.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h" /* xTaskCreateWithCaps — PSRAM stack */
@@ -36,16 +39,18 @@
 #include "lwip/pbuf.h"
 #include "lwip/prot/ip4.h"
 #include "lwip/tcpip.h"
+#include "lwip/udp.h"
 #include "nvs.h"
 #include "nvs_params.h" /* NVS_NAMESPACE */
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
+#include "dns_relay.h"
 #include "lwip_route_hook.h"
 #include "microlink.h"
-#include "tailscale_config.h"
 #include "ping/ping_sock.h"
+#include "tailscale_config.h"
 
 static const char *TAG = "exit_route";
 
@@ -263,11 +268,60 @@ static struct netif *cgnat_local_exception(uint32_t dst_hbo, const char **why) {
     return NULL;
 }
 
+/* Is src an address on the access point's subnet, other than the router's own? */
+static bool is_ap_client(uint32_t src_hbo) {
+    extern struct netif *netif_list;
+    for (struct netif *n = netif_list; n; n = n->next) {
+        if (!netif_is_ap(n) || !netif_is_up(n))
+            continue;
+        uint32_t addr = lwip_ntohl(netif_ip4_addr(n)->addr);
+        uint32_t mask = lwip_ntohl(netif_ip4_netmask(n)->addr);
+        if (addr && src_hbo != addr && ((src_hbo ^ addr) & mask) == 0)
+            return true;
+    }
+    return false;
+}
+
+/* The uplink the captive-portal probe uses: ESP-NETIF's default, which stays
+ * on Ethernet or STA while netif_default points at the tunnel. */
+static struct netif *portal_uplink(void) {
+    esp_netif_t *e = esp_netif_get_default_netif();
+    struct netif *n = e ? esp_netif_get_netif_impl(e) : NULL;
+    return netif_is_uplink(n) ? n : NULL;
+}
+
+/* The interface for a packet from an AP client to the sign-in page of a
+ * captive portal, or NULL when dst is not one of its addresses or no sign-in
+ * window is open. A portal sits on a private or a public address, so this
+ * comes before those rules. 100.64.0.0/10 keeps its own rule, which lets the
+ * uplink's own subnet through. An accepted route keeps the tunnel, unless the
+ * address is on the uplink's own subnet.
+ *
+ * The router's own traffic never gets this exception, the DNS relay's queries
+ * least of all. The hook does not see protocol and port: what else a client
+ * sends to the address, portal_packet() refuses. */
+static struct netif *portal_netif(uint32_t src_hbo, uint32_t dst_hbo) {
+    if (!captive_portal_allows(lwip_htonl(dst_hbo)))
+        return NULL;
+    if (dst_hbo >= 0xE0000000UL || ip_in_cgnat(dst_hbo) || is_tailnet_peer(dst_hbo))
+        return NULL;
+    if (!is_ap_client(src_hbo))
+        return NULL;
+    struct netif *onlink = find_onlink_netif(dst_hbo);
+    if (onlink)
+        return onlink;
+    return find_accepted_route(dst_hbo) ? NULL : portal_uplink();
+}
+
 /* Fail closed: must a packet from an AP client to dst be dropped rather than
  * leave through the uplink? The route hook can only prefer an interface.
  * When the tunnel netif does not exist (before the control plane answered,
  * during a reconnect) its choice falls through to the default route, which is
- * the uplink, so __wrap_ip_napt_forward asks here before letting go. */
+ * the uplink, so __wrap_ip_napt_forward asks here before letting go.
+ *
+ * Knows nothing of the sign-in page: the DNS relay chooses its path by this
+ * answer, and a portal can claim any address, that of the relay's resolver
+ * included. */
 static bool uplink_forbidden(uint32_t dst_hbo) {
     if (!tailscale_enabled)
         return false;
@@ -800,6 +854,8 @@ void lwip_route_hook_init(void)
  * reachable via the STA gateway).
  *
  * Order of precedence:
+ *   0. From an AP client to an address of a captive portal's sign-in page,
+ *      while a sign-in window is open: the uplink (portal_netif()).
  *   1. CGNAT dst (100.64.0.0/10) — always to wg netif (Phase 1.5c).
  *   2. Exit-node on AND lan_bypass on AND dst is in some non-wg netif's
  *      prefix → that netif.
@@ -848,6 +904,11 @@ struct netif *__wrap_ip4_route_src_hook(const ip4_addr_t *src,
     if (dest == NULL) return NULL;
     uint32_t dst_hbo = lwip_ntohl(dest->addr);
     uint32_t src_hbo = (src != NULL) ? lwip_ntohl(src->addr) : 0;
+
+    /* 0. The sign-in page of a captive portal, while signing in. */
+    struct netif *portal = portal_netif(src_hbo, dst_hbo);
+    if (portal != NULL)
+        return portal;
 
     /* 1. Tailnet CGNAT -> WG, unless the address belongs to the uplink side
      * (see cgnat_local_exception). */
@@ -1087,6 +1148,13 @@ void route_explain(uint32_t src_hbo, uint32_t dst_hbo,
         }
     }
 
+    struct netif *portal = portal_netif(src_hbo, dst_hbo);
+    if (portal != NULL) {
+        name_netif(portal, out_netif, out_netif_size);
+        snprintf(out, out_size, "Wi-Fi sign-in page, open to web traffic (TCP) while signing in");
+        return;
+    }
+
     /* 1. CGNAT (mirrors the hook, exception included). */
     if (ip_in_cgnat(dst_hbo)) {
         const char *why = NULL;
@@ -1310,6 +1378,94 @@ void route_explain(uint32_t src_hbo, uint32_t dst_hbo,
 }
 
 /* ---------------------------------------------------------------------
+ * The DNS relay's queries with an exit node.
+ *
+ * The relay asks on behalf of AP clients, so its query takes the path the
+ * client's own packet would. The router's other traffic to public addresses
+ * uses the uplink on purpose, and lwIP cannot tell the two apart by route:
+ * a query for the tunnel is therefore handed to the WG netif directly, with
+ * no route lookup. Choosing the path and sending are one step on the TCPIP
+ * thread, so a tunnel that goes away in between cannot turn it to the uplink.
+ * One pcb per query: an answer after the timeout finds no pcb.
+ * --------------------------------------------------------------------- */
+typedef struct {
+    uint32_t upstream_nbo;
+    const uint8_t *q;
+    int qlen;
+    uint8_t *out;
+    int out_size;
+    int out_len;
+    struct udp_pcb *pcb;
+    SemaphoreHandle_t done;
+} dns_query_t;
+
+static void dns_query_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *addr, u16_t port) {
+    (void)pcb;
+    dns_query_t *d = (dns_query_t *)arg;
+    /* Only from the tunnel, and only this query's transaction id: anything
+     * else is ignored and the wait goes on. An answer larger than the buffer
+     * is cut; the relay handles that. */
+    if (d->out_len == 0 && port == 53 && IP_IS_V4(addr) && netif_is_wg(ip_current_input_netif()) &&
+        ip4_addr_get_u32(ip_2_ip4(addr)) == d->upstream_nbo && p->tot_len >= 12 && pbuf_get_at(p, 0) == d->q[0] &&
+        pbuf_get_at(p, 1) == d->q[1]) {
+        d->out_len = pbuf_copy_partial(p, d->out, p->tot_len, 0);
+        xSemaphoreGive(d->done);
+    }
+    pbuf_free(p);
+}
+
+static esp_err_t dns_query_send(void *ctx) {
+    dns_query_t *d = (dns_query_t *)ctx;
+    if (d->qlen < 12)
+        return ESP_ERR_INVALID_ARG;
+    if (!uplink_forbidden(lwip_ntohl(d->upstream_nbo)))
+        return ESP_ERR_NOT_SUPPORTED;
+    struct netif *wg = find_wg_netif();
+    if (wg == NULL || !netif_is_up(wg))
+        return ESP_ERR_INVALID_STATE;
+
+    d->pcb = udp_new_ip_type(IPADDR_TYPE_V4);
+    if (d->pcb == NULL)
+        return ESP_ERR_NO_MEM;
+    udp_recv(d->pcb, dns_query_recv, d);
+    err_t e = udp_bind(d->pcb, IP4_ADDR_ANY, 0);
+    struct pbuf *p = (e == ERR_OK) ? pbuf_alloc(PBUF_TRANSPORT, d->qlen, PBUF_RAM) : NULL;
+    if (p == NULL)
+        return ESP_ERR_NO_MEM;
+    pbuf_take(p, d->q, d->qlen);
+    ip_addr_t dst = IPADDR4_INIT(d->upstream_nbo);
+    e = udp_sendto_if_src(d->pcb, p, &dst, 53, wg, netif_ip_addr4(wg));
+    pbuf_free(p);
+    return e == ERR_OK ? ESP_OK : ESP_FAIL;
+}
+
+static esp_err_t dns_query_close(void *ctx) {
+    dns_query_t *d = (dns_query_t *)ctx;
+    if (d->pcb)
+        udp_remove(d->pcb);
+    d->pcb = NULL;
+    return ESP_OK;
+}
+
+bool lwip_route_hook_exit_node_in_use(void) { return tailscale_enabled && tailscale_exit_node_ip != 0; }
+
+int lwip_route_hook_dns_query(uint32_t upstream_nbo, const uint8_t *q, int qlen, uint8_t *out, int out_size,
+                              int timeout_ms) {
+    dns_query_t d = {.upstream_nbo = upstream_nbo, .q = q, .qlen = qlen, .out = out, .out_size = out_size};
+    d.done = xSemaphoreCreateBinary();
+    if (d.done == NULL)
+        return 0;
+    esp_err_t err = esp_netif_tcpip_exec(dns_query_send, &d);
+    if (err == ESP_OK)
+        xSemaphoreTake(d.done, pdMS_TO_TICKS(timeout_ms));
+    esp_netif_tcpip_exec(dns_query_close, &d);
+    vSemaphoreDelete(d.done);
+    if (err == ESP_ERR_NOT_SUPPORTED)
+        return DNS_RELAY_DIRECT;
+    return d.out_len;
+}
+
+/* ---------------------------------------------------------------------
  * Phase 1.9k: ip_napt_forward wrapper.
  *
  * Hooked via --wrap=ip_napt_forward in main/CMakeLists.txt. We intercept
@@ -1361,13 +1517,26 @@ extern err_t __real_ip_napt_forward(struct pbuf *p, struct ip_hdr *iphdr,
  *   inbound ICMP/UDP (tailnet → AP):works (no 4-tuple, NAPT-state aware)
  *   outbound ICMP/UDP (AP → tailnet):works via NAPT (src rewritten as before)
  */
-err_t __wrap_ip_napt_forward(struct pbuf *p, struct ip_hdr *iphdr,
-                               struct netif *inp, struct netif *outp)
-{
+
+/* May this packet leave through outp because it is a client's web request to
+ * the sign-in page? A later fragment carries no ports and is refused. */
+static bool portal_packet(const struct pbuf *p, const struct ip_hdr *iphdr, const struct netif *outp) {
+    u16_t hlen = IPH_HL_BYTES(iphdr);
+    if (IPH_PROTO(iphdr) != 6 /* IPPROTO_TCP */ || (IPH_OFFSET(iphdr) & PP_HTONS(IP_OFFMASK)) != 0 ||
+        p->len < hlen + 4) {
+        return false;
+    }
+    const uint8_t *tcp = (const uint8_t *)iphdr + hlen;
+    return captive_portal_allows_port((uint16_t)((tcp[2] << 8) | tcp[3])) &&
+           portal_netif(lwip_ntohl(iphdr->src.addr), lwip_ntohl(iphdr->dest.addr)) == outp;
+}
+
+err_t __wrap_ip_napt_forward(struct pbuf *p, struct ip_hdr *iphdr, struct netif *inp, struct netif *outp) {
     if (iphdr != NULL) {
         uint32_t dest_hbo = lwip_ntohl(iphdr->dest.addr);
         /* Any error makes ip4_forward drop the packet. */
-        if (netif_is_ap(inp) && netif_is_outside_tunnel(outp) && uplink_forbidden(dest_hbo)) {
+        if (netif_is_ap(inp) && netif_is_outside_tunnel(outp) && uplink_forbidden(dest_hbo) &&
+            !portal_packet(p, iphdr, outp)) {
             return ERR_RTE;
         }
         if (ip_in_cgnat(dest_hbo) && IPH_PROTO(iphdr) == 6 /* IPPROTO_TCP */) {

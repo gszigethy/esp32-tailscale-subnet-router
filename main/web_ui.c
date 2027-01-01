@@ -5,6 +5,7 @@
 #include "web_ui.h"
 #include "acl.h"
 #include "cJSON.h"
+#include "captive_portal.h"
 #include "ddns.h"
 #include "dhcp_reservations.h"
 #include "dhcps_ext.h"
@@ -118,11 +119,14 @@ static void ip4_to_str(uint32_t ip_nbo, char *out, size_t out_size)
 static bool  request_authenticated(httpd_req_t *req);
 static void  ip4_hbo_to_str(uint32_t hbo, char *out, size_t out_size);
 static char *device_name_dup(void);
-static int   subnet_mask_prefix_len(uint32_t mask_nbo);
+static int subnet_mask_prefix_len(uint32_t mask_nbo);
 
-static esp_err_t require_auth(httpd_req_t *req)
-{
-    if (request_authenticated(req)) return ESP_OK;
+static esp_err_t recv_body(httpd_req_t *req, char *buf, size_t buf_size, int *out_len);
+static cJSON *captive_to_json(void);
+
+static esp_err_t require_auth(httpd_req_t *req) {
+    if (request_authenticated(req))
+        return ESP_OK;
     httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "auth required");
     return ESP_FAIL;
 }
@@ -333,6 +337,7 @@ static esp_err_t status_handler(httpd_req_t *req)
         cJSON_AddStringToObject(sta, "route_cidr", sta_cidr_nv);
     free(sta_cidr_nv);
     cJSON_AddItemToObject(root, "sta", sta);
+    cJSON_AddItemToObject(root, "captive", captive_to_json());
 
     /* ETH (wired uplink) — connected, IP, mask, GW, CIDR, MAC. */
     {
@@ -550,15 +555,131 @@ static esp_err_t status_handler(httpd_req_t *req)
 }
 
 static const httpd_uri_t uri_status = {
-    .uri      = "/api/status",
-    .method   = HTTP_GET,
-    .handler  = status_handler,
+    .uri = "/api/status",
+    .method = HTTP_GET,
+    .handler = status_handler,
     .user_ctx = NULL,
 };
 
+/* Captive-portal state, shared by /api/status and /api/captive. NULL when out
+ * of memory, which cJSON takes as "nothing to add". */
+static cJSON *captive_to_json(void) {
+    captive_info_t *ci = heap_caps_malloc(sizeof *ci, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!ci)
+        return NULL;
+    captive_portal_get(ci);
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddBoolToObject(o, "enabled", ci->enabled);
+    cJSON_AddStringToObject(o, "state", captive_state_name(ci->state));
+    cJSON_AddBoolToObject(o, "window_open", ci->window_open);
+    cJSON_AddNumberToObject(o, "window_left_s", ci->window_left_s);
+    cJSON_AddNumberToObject(o, "checks", ci->checks);
+    cJSON_AddStringToObject(o, "portal_url", ci->portal_url);
+    cJSON_AddStringToObject(o, "found_hosts", ci->found_hosts);
+    cJSON *ports = cJSON_AddArrayToObject(o, "found_ports"); /* besides 80 and 443 */
+    for (int i = 0; i < CAPTIVE_PORTS_MAX; i++) {
+        if (ci->found_ports[i])
+            cJSON_AddItemToArray(ports, cJSON_CreateNumber(ci->found_ports[i]));
+    }
+    cJSON_AddStringToObject(o, "extra_hosts", ci->extra_hosts);
+    cJSON_AddStringToObject(o, "probe_url", ci->probe_url);
+    heap_caps_free(ci);
+    return o;
+}
+
+static esp_err_t captive_send(httpd_req_t *req) {
+    cJSON *o = captive_to_json();
+    char *body = o ? cJSON_PrintUnformatted(o) : NULL;
+    cJSON_Delete(o);
+    if (!body) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr(req, body);
+    free(body);
+    return err;
+}
+
+static esp_err_t captive_get_handler(httpd_req_t *req) {
+    if (require_auth(req) != ESP_OK)
+        return ESP_FAIL;
+    return captive_send(req);
+}
+
+/* POST /api/captive takes any of:
+ *   {"enabled":bool, "probe_url":str, "extra_hosts":str,
+ *    "action":"open"|"close"|"recheck"}
+ * Answers with the resulting state. */
+static esp_err_t captive_post_handler(httpd_req_t *req) {
+    if (require_auth(req) != ESP_OK)
+        return ESP_FAIL;
+    char buf[1024];
+    if (recv_body(req, buf, sizeof buf, NULL) != ESP_OK)
+        return ESP_FAIL;
+    cJSON *root = cJSON_Parse(buf);
+    if (!root) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid JSON");
+        return ESP_FAIL;
+    }
+
+    const char *bad = NULL;
+    esp_err_t err = ESP_OK;
+    const cJSON *it = cJSON_GetObjectItem(root, "probe_url");
+    if (cJSON_IsString(it)) {
+        err = captive_portal_set_probe_url(it->valuestring);
+        if (err == ESP_ERR_INVALID_ARG)
+            bad = "The check address must be a plain http:// URL";
+    }
+    it = cJSON_GetObjectItem(root, "extra_hosts");
+    if (err == ESP_OK && cJSON_IsString(it)) {
+        err = captive_portal_set_extra_hosts(it->valuestring);
+        if (err == ESP_ERR_INVALID_ARG)
+            bad = "Extra hosts must be plain host names, separated by commas";
+    }
+    it = cJSON_GetObjectItem(root, "enabled");
+    if (err == ESP_OK && cJSON_IsBool(it))
+        err = captive_portal_set_enabled(cJSON_IsTrue(it));
+
+    it = cJSON_GetObjectItem(root, "action");
+    if (err == ESP_OK && cJSON_IsString(it)) {
+        if (strcmp(it->valuestring, "open") == 0) {
+            if (!captive_portal_open())
+                bad = "There is no sign-in page to open";
+        } else if (strcmp(it->valuestring, "close") == 0) {
+            captive_portal_close();
+        } else if (strcmp(it->valuestring, "recheck") == 0) {
+            captive_portal_recheck();
+        } else {
+            bad = "unknown action";
+        }
+    }
+    cJSON_Delete(root);
+
+    if (bad) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, bad);
+        return ESP_FAIL;
+    }
+    if (err != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, esp_err_to_name(err));
+        return ESP_FAIL;
+    }
+    return captive_send(req);
+}
+
+static const httpd_uri_t uri_captive_get = {
+    .uri = "/api/captive",
+    .method = HTTP_GET,
+    .handler = captive_get_handler,
+};
+static const httpd_uri_t uri_captive_post = {
+    .uri = "/api/captive",
+    .method = HTTP_POST,
+    .handler = captive_post_handler,
+};
+
 /* Helper: read NVS string and attach to obj if non-empty. Frees the buffer. */
-static void add_nvs_string(cJSON *obj, const char *json_key, const char *nvs_key)
-{
+static void add_nvs_string(cJSON *obj, const char *json_key, const char *nvs_key) {
     char *s = nvs_param_get_str(nvs_key);
     if (s) {
         if (s[0]) cJSON_AddStringToObject(obj, json_key, s);
@@ -2734,12 +2855,14 @@ static esp_err_t tailscale_handler(httpd_req_t *req)
     cJSON_AddNumberToObject(settings, "max_peers",               tailscale_max_peers);
     cJSON_AddNumberToObject(settings, "max_peers_limit", TAILSCALE_MAX_PEERS_LIMIT);
     cJSON_AddNumberToObject(settings, "default_derp_region",     tailscale_default_derp_region);
-    cJSON_AddBoolToObject  (settings, "netcheck_override",       tailscale_netcheck_override != 0);
-    cJSON_AddNumberToObject(settings, "netcheck_threshold_ms",   tailscale_netcheck_threshold_ms);
-    cJSON_AddBoolToObject  (settings, "lan_bypass",              tailscale_lan_bypass != 0);
-    cJSON_AddBoolToObject  (settings, "accept_routes",           tailscale_accept_routes != 0);
-    cJSON_AddBoolToObject  (settings, "snat_subnet_routes",      tailscale_snat_subnet_routes != 0);
-    cJSON_AddBoolToObject  (settings, "advertise_ap",            tailscale_advertise_ap != 0);
+    cJSON_AddBoolToObject(settings, "netcheck_override", tailscale_netcheck_override != 0);
+    cJSON_AddNumberToObject(settings, "netcheck_threshold_ms", tailscale_netcheck_threshold_ms);
+    cJSON_AddBoolToObject(settings, "lan_bypass", tailscale_lan_bypass != 0);
+    cJSON_AddBoolToObject(settings, "pq_hybrid", tailscale_pq_hybrid != 0);
+    cJSON_AddBoolToObject(settings, "psram", esp_psram_get_size() > 0);
+    cJSON_AddBoolToObject(settings, "accept_routes", tailscale_accept_routes != 0);
+    cJSON_AddBoolToObject(settings, "snat_subnet_routes", tailscale_snat_subnet_routes != 0);
+    cJSON_AddBoolToObject(settings, "advertise_ap", tailscale_advertise_ap != 0);
     {
         /* The saved switch (it takes effect after a restart, like the exit
          * node selection) and what this boot is actually doing. */
@@ -3010,14 +3133,15 @@ static esp_err_t tailscale_save_handler(httpd_req_t *req)
         _TS_REFRESH_BOOL("enabled",                 tailscale_enabled);
         _TS_REFRESH_NUM ("max_peers",               tailscale_max_peers);
         _TS_REFRESH_NUM ("default_derp_region",     tailscale_default_derp_region);
-        _TS_REFRESH_NUM ("netcheck_threshold_ms",   tailscale_netcheck_threshold_ms);
-        _TS_REFRESH_BOOL("netcheck_override",       tailscale_netcheck_override);
-        _TS_REFRESH_BOOL("lan_bypass",              tailscale_lan_bypass);
-        _TS_REFRESH_BOOL("accept_routes",           tailscale_accept_routes);
-        _TS_REFRESH_BOOL("snat_subnet_routes",      tailscale_snat_subnet_routes);
-        _TS_REFRESH_BOOL("advertise_ap",            tailscale_advertise_ap);
+        _TS_REFRESH_NUM("netcheck_threshold_ms", tailscale_netcheck_threshold_ms);
+        _TS_REFRESH_BOOL("netcheck_override", tailscale_netcheck_override);
+        _TS_REFRESH_BOOL("lan_bypass", tailscale_lan_bypass);
+        _TS_REFRESH_BOOL("pq_hybrid", tailscale_pq_hybrid);
+        _TS_REFRESH_BOOL("accept_routes", tailscale_accept_routes);
+        _TS_REFRESH_BOOL("snat_subnet_routes", tailscale_snat_subnet_routes);
+        _TS_REFRESH_BOOL("advertise_ap", tailscale_advertise_ap);
 
-        #undef _TS_REFRESH_STR
+#undef _TS_REFRESH_STR
         #undef _TS_REFRESH_BOOL
         #undef _TS_REFRESH_NUM
         /* Store the value the peer table will actually use (1..build max). */
@@ -3034,6 +3158,7 @@ static esp_err_t tailscale_save_handler(httpd_req_t *req)
         const cJSON *bool_keys[][2] = {
             {cJSON_GetObjectItem(s, "netcheck_override"), (void *)"ts_nc_ovr"},
             {cJSON_GetObjectItem(s, "lan_bypass"), (void *)"ts_lan_bp"},
+            {cJSON_GetObjectItem(s, "pq_hybrid"), (void *)"ts_pq_hyb"},
             {cJSON_GetObjectItem(s, "accept_routes"), (void *)"ts_acpt_rt"},
             {cJSON_GetObjectItem(s, "snat_subnet_routes"), (void *)"ts_snat_sr"},
             {cJSON_GetObjectItem(s, "advertise_ap"), (void *)"ts_adv_ap"},
@@ -5596,10 +5721,10 @@ void web_ui_init(void)
      * gracefully fall back — so the backup feature still works over
      * plain HTTP, just with a one-time ~3 s PBKDF2 cost in pure JS
      * instead of WebCrypto's ~100 ms. */
-    httpd_config_t conf           = HTTPD_DEFAULT_CONFIG();
-    conf.uri_match_fn             = httpd_uri_match_wildcard;
-    conf.max_uri_handlers = 72; /* 67 registered; reg_uri() logs if this runs out */
-    conf.stack_size               = 12288;
+    httpd_config_t conf = HTTPD_DEFAULT_CONFIG();
+    conf.uri_match_fn = httpd_uri_match_wildcard;
+    conf.max_uri_handlers = 72; /* 70 registered; reg_uri() logs if this runs out */
+    conf.stack_size = 12288;
     /* Without the mbedTLS context cost we can afford the bigger pool
      * the pre-HTTPS web server used. The SPA's first-paint opens 5-7
      * parallel fetches; 13 leaves slack for the SPA + a sibling
@@ -5616,6 +5741,8 @@ void web_ui_init(void)
     reg_uri(server, &uri_favicon);
     peer_dns_start();
     reg_uri(server, &uri_status);
+    reg_uri(server, &uri_captive_get);
+    reg_uri(server, &uri_captive_post);
     reg_uri(server, &uri_network);
     reg_uri(server, &uri_network_save);
     reg_uri(server, &uri_network_scan);

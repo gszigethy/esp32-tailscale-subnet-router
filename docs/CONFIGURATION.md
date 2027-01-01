@@ -25,6 +25,54 @@ Up to **5** networks, tried in order. Per network:
 | **Static IP** *(optional)* | `ip` / `mask` / `gw` / `dns`; empty = DHCP. |
 | **WPA2-Enterprise (EAP)** *(optional)* | Method, phase-2, identity/username/password, optional CA bundle. |
 
+## Network → Wi-Fi sign-in (hotels, airports)
+
+| Field | Default | Meaning |
+|---|---|---|
+| **Look for a sign-in page on the uplink** | off | Off: no check is sent. On: the router requests a small page over plain HTTP, every 15 s until the internet works and every 2 min after that. |
+| **Extra hosts of the sign-in page** | — | Comma-separated host names or IPv4 addresses, matched exactly. Needed when the page loads parts from hosts the router did not find itself. |
+| **Check address** | Google, Cloudflare | A plain `http://` address that answers `204`. Needed where the built-in ones are blocked. |
+
+When the network answers with a sign-in page, the Status page shows a
+**Sign in** button. It opens the page in a new tab and starts a sign-in
+window that ends when the internet works, when you press **Stop**, when the
+uplink drops, or after 10 minutes.
+
+During the window, AP clients reach the sign-in page outside the tunnel,
+also with an exit node set. Everything else keeps to its usual path:
+
+- The page's hosts are the ones in the redirects the router received, plus
+  the extra hosts. The DNS relay asks the uplink's resolver about these names
+  only, so clients have to use the relay (the default).
+- The names and ports are fixed when the window opens and shown in the sign-in
+  bar. A page that turns up later needs **Stop** and a new **Sign in**.
+- AP clients get through to the addresses in those answers only, over TCP
+  to port 80, 443 and any port from 1024 up that the redirects named. With an
+  exit node set, anything else they send to these addresses is dropped, unless
+  it could leave outside the tunnel without a sign-in too (LAN bypass).
+- What remains open during the window: web traffic from AP clients to the
+  addresses the portal names, up to 16, leaves outside the tunnel, whatever is
+  behind them. The network's own answers decide which addresses those are.
+- With an exit node set, the DNS relay's own upstream is never let through,
+  whatever the network answers. The relay drops its cache when a window opens
+  and when it closes; the addresses are forgotten when it closes.
+- A tailnet peer's address always stays in the tunnel, and so does the rest of
+  100.64.0.0/10, unless the page is on the uplink's own subnet. The same goes
+  for accepted routes.
+
+The router's own checks always leave through the uplink, also with an exit
+node set and the tunnel up: a DNS lookup of the check address with the uplink's
+resolver and a plain HTTP request to it, for as long as the feature is on. The
+uplink's network and the operator of the check address see them. While the
+network answers with a sign-in page and no window is open, each check also
+follows that page's redirects, up to four, to see which hosts and ports it uses
+now.
+
+Redirects inside an `https://` page cannot be read, so a page that moves on
+to another host from there may need that host as an extra host. The sign-in
+pop-up of phones and laptops may not appear with an exit node set; use the
+button.
+
 ## Network → Access Point (AP)
 
 | Field | Default | Meaning |
@@ -35,7 +83,7 @@ Up to **5** networks, tried in order. Per network:
 | **AP IP / Subnet mask** | `192.168.4.1` / `255.255.255.0` | The AP subnet. Changing it offers to update the advertised Tailscale route. |
 | **DNS served to AP clients** | this device | Empty = the on-board forwarder; or push a specific resolver. |
 | **On-board DNS forwarder** | on | Resolver + PSRAM response cache for AP clients. |
-| **Forwarder upstream** | learned / `1.1.1.1` | Upstream resolver the forwarder queries. |
+| **Forwarder upstream** | learned / `1.1.1.1` | Upstream resolver the forwarder queries. With an exit node set, the uplink's resolver is not used: empty means `1.1.1.1`, asked through the tunnel, and only cached names are answered while the tunnel is down. Names that only the uplink's network knows do not resolve then. A private address on the uplink's LAN entered here is still asked directly, like any other LAN address. |
 | **Hide SSID** | off | Stop broadcasting the SSID in beacons. |
 
 ## Network → DHCP, clients, denylist, port forwarding
@@ -60,6 +108,7 @@ Up to **5** networks, tried in order. Per network:
 | **Exit node** | Route AP-client public traffic through this tailnet exit node. Fails closed if unreachable. |
 | **Max peers** | Upper bound on tracked peers. |
 | **Accept peer subnet routes** | Install routes other nodes advertise. |
+| **Post-quantum hybrid handshake (experimental)** | Off by default. Uses the X25519 + ML-KEM-768 WireGuard handshake of Tailscale 1.106 with every peer that supports it; older peers keep the standard handshake. The two ends decide from what the control server says about each other and there is no fallback, as in the official client. Needs Headscale 0.29.8 or later when self-hosting. Takes effect after a restart. |
 | **LAN bypass when using an exit node** | RFC1918 destinations stay on the local LAN even with an exit node selected. |
 
 ### Offering the router as an exit node
@@ -386,3 +435,40 @@ LibreNMS Service with the monitoring plugin `check_snmp` on
 | **Firmware update (OTA)** | Manual upload, or polled auto-install window. Optional **beta channel** also offers GitHub pre-releases (off by default = stable releases only). |
 | **Encrypted backup / restore** | Export/import the full config, encrypted with a passphrase. |
 | **Danger zone** | Reboot, factory reset, reset Tailscale identity. |
+
+## Preseeding: a router that comes up configured
+
+`tools/preseed.py` puts the settings into the firmware image, so a router joins
+its Wi-Fi and the tailnet on the first boot, with no setup on the device.
+
+```
+pip install esp-idf-nvs-partition-gen
+python tools/preseed.py settings.json --factory factory-full.bin
+esptool --chip esp32s3 write_flash 0x0 preseeded-full.bin
+```
+
+`factory-full.bin` is the asset of the release. `settings.json`:
+
+```json
+{
+  "wifi_ssid": "HomeNet",
+  "wifi_password": "secret-password",
+  "auth_key": "tskey-auth-...",
+  "login_server": "",
+  "hostname": "esp-router",
+  "advertise_routes": "192.168.1.0/24",
+  "ap_ssid": "ESP32-Router",
+  "ap_password": "another-password"
+}
+```
+
+Only `wifi_ssid` and `auth_key` are required. `login_server` is for Headscale.
+
+- `preseeded-full.bin`, `nvs.bin` and `settings.json` hold the Wi-Fi password and
+  the auth key in plain text. Use a one-time, short-lived auth key and delete
+  the files after flashing.
+- The image carries no admin password: the web UI asks for one the first time
+  it is opened, and until then anyone on the network can set it.
+- Advertised routes still need approval in the admin console, unless the auth
+  key's tags are auto-approved.
+- Flashing at `0x0` replaces every earlier setting on the device.
