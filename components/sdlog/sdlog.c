@@ -352,7 +352,8 @@ static void prune_old_files(void)
         char oldest[SDLOG_NAME_MAX] = {0};
         struct dirent *e;
         while ((e = readdir(d)) != NULL) {
-            if (e->d_type == DT_DIR) continue;
+            if (e->d_type == DT_DIR)
+                continue;
             const char *dot = strrchr(e->d_name, '.');
             if (!dot || strcasecmp(dot, ".LOG") != 0)
                 continue;
@@ -519,9 +520,10 @@ static void emit_snap(uint64_t now_ms, uint32_t hb_age_s, uint32_t coord_age_s)
                      derp, wg, netio, (unsigned)hb_age_s, (unsigned)coord_age_s, ml_state_str(ml_st), online, peers,
                      (unsigned)atomic_load(&s_dropped));
     if (n > 0) {
-        if (n > (int)sizeof line) n = sizeof line;
+        if (n > (int)sizeof line)
+            n = sizeof line;
         size_t w = fwrite(line, 1, (size_t)n, s_fp);
-        s_cur_bytes     += (uint32_t)w;
+        s_cur_bytes += (uint32_t)w;
         s_bytes_written += (uint32_t)w;
     }
 }

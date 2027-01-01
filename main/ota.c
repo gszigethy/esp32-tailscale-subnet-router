@@ -26,7 +26,7 @@
 
 static const char *TAG = "ota";
 
-#define OTA_REPO_OWNER       "gszigethy"
+#define OTA_REPO_OWNER "gszigethy"
 #define OTA_REPO_NAME "esp32-tailscale-subnet-router"
 #define OTA_ASSET_NAME "firmware.bin"
 #define OTA_HTTP_RX_BUF 2048
@@ -38,11 +38,12 @@ static const char *TAG = "ota";
                                  * and fails to parse (http_get_text logs it). A plain malloc that lands in PSRAM. */
 #define OTA_RELEASES_PER_PAGE 5 /* beta channel: newest N releases to scan (newest beta is among these) */
 
-#define OTA_POLL_INTERVAL_S (24 * 3600)  /* 1 day — non-configurable */
-#define OTA_BOOT_GRACE_S 20              /* settle before the first poll */
-#define OTA_TICK_S           60          /* scheduler loop tick — checks
-                                          * the install_hour and re-polls
-                                          * every OTA_POLL_INTERVAL_S */
+#define OTA_POLL_INTERVAL_S (24 * 3600) /* 1 day — non-configurable */
+#define OTA_BOOT_GRACE_S 20             /* settle before the first poll */
+#define OTA_TICK_S                                                                                                     \
+    60 /* scheduler loop tick — checks                                                                               \
+        * the install_hour and re-polls                                                                                \
+        * every OTA_POLL_INTERVAL_S */
 
 /* Settings (NVS-backed) + observed-state. Strings are guarded by the
  * recursive mutex; bool/int settings stay volatile-and-atomic since they

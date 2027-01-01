@@ -651,10 +651,9 @@ static void eth_uplink_went_down(const char *why)
     portmap_install_all(); /* re-bind forwards to the remaining uplink */
 }
 
-static void eth_ip_event_handler(void *arg, esp_event_base_t event_base,
-                                  int32_t event_id, void *event_data)
-{
-    if (event_base != IP_EVENT) return;
+static void eth_ip_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data) {
+    if (event_base != IP_EVENT)
+        return;
 
     if (event_id == IP_EVENT_ETH_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;

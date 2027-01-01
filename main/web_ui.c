@@ -116,8 +116,8 @@ static void ip4_to_str(uint32_t ip_nbo, char *out, size_t out_size)
 }
 
 /* Forward decls — definitions live further down. */
-static bool  request_authenticated(httpd_req_t *req);
-static void  ip4_hbo_to_str(uint32_t hbo, char *out, size_t out_size);
+static bool request_authenticated(httpd_req_t *req);
+static void ip4_hbo_to_str(uint32_t hbo, char *out, size_t out_size);
 static char *device_name_dup(void);
 static int subnet_mask_prefix_len(uint32_t mask_nbo);
 
@@ -682,7 +682,8 @@ static const httpd_uri_t uri_captive_post = {
 static void add_nvs_string(cJSON *obj, const char *json_key, const char *nvs_key) {
     char *s = nvs_param_get_str(nvs_key);
     if (s) {
-        if (s[0]) cJSON_AddStringToObject(obj, json_key, s);
+        if (s[0])
+            cJSON_AddStringToObject(obj, json_key, s);
         free(s);
     }
 }
@@ -2848,13 +2849,17 @@ static esp_err_t tailscale_handler(httpd_req_t *req)
             cJSON_AddStringToObject(settings, "auth_key_preview", preview);
         }
     }
-    if (tailscale_hostname)         cJSON_AddStringToObject(settings, "hostname",       tailscale_hostname);
-    if (tailscale_login_server)     cJSON_AddStringToObject(settings, "login_server",   tailscale_login_server);
-    if (tailscale_ipn_version)      cJSON_AddStringToObject(settings, "ipn_version",    tailscale_ipn_version);
-    if (tailscale_advertise_routes) cJSON_AddStringToObject(settings, "advertise_routes", tailscale_advertise_routes);
-    cJSON_AddNumberToObject(settings, "max_peers",               tailscale_max_peers);
+    if (tailscale_hostname)
+        cJSON_AddStringToObject(settings, "hostname", tailscale_hostname);
+    if (tailscale_login_server)
+        cJSON_AddStringToObject(settings, "login_server", tailscale_login_server);
+    if (tailscale_ipn_version)
+        cJSON_AddStringToObject(settings, "ipn_version", tailscale_ipn_version);
+    if (tailscale_advertise_routes)
+        cJSON_AddStringToObject(settings, "advertise_routes", tailscale_advertise_routes);
+    cJSON_AddNumberToObject(settings, "max_peers", tailscale_max_peers);
     cJSON_AddNumberToObject(settings, "max_peers_limit", TAILSCALE_MAX_PEERS_LIMIT);
-    cJSON_AddNumberToObject(settings, "default_derp_region",     tailscale_default_derp_region);
+    cJSON_AddNumberToObject(settings, "default_derp_region", tailscale_default_derp_region);
     cJSON_AddBoolToObject(settings, "netcheck_override", tailscale_netcheck_override != 0);
     cJSON_AddNumberToObject(settings, "netcheck_threshold_ms", tailscale_netcheck_threshold_ms);
     cJSON_AddBoolToObject(settings, "lan_bypass", tailscale_lan_bypass != 0);
@@ -3114,25 +3119,27 @@ static esp_err_t tailscale_save_handler(httpd_req_t *req)
                     global_var = strdup(_v->valuestring);                   \
                 }                                                           \
             } while (0)
-        #define _TS_REFRESH_BOOL(json_key, global_var)                      \
-            do {                                                            \
-                const cJSON *_v = cJSON_GetObjectItem(s, json_key);         \
-                if (cJSON_IsBool(_v)) global_var = cJSON_IsTrue(_v) ? 1 : 0;\
-            } while (0)
-        #define _TS_REFRESH_NUM(json_key, global_var)                       \
-            do {                                                            \
-                const cJSON *_v = cJSON_GetObjectItem(s, json_key);         \
-                if (cJSON_IsNumber(_v)) global_var = (int32_t)_v->valuedouble; \
-            } while (0)
+#define _TS_REFRESH_BOOL(json_key, global_var)                                                                         \
+    do {                                                                                                               \
+        const cJSON *_v = cJSON_GetObjectItem(s, json_key);                                                            \
+        if (cJSON_IsBool(_v))                                                                                          \
+            global_var = cJSON_IsTrue(_v) ? 1 : 0;                                                                     \
+    } while (0)
+#define _TS_REFRESH_NUM(json_key, global_var)                                                                          \
+    do {                                                                                                               \
+        const cJSON *_v = cJSON_GetObjectItem(s, json_key);                                                            \
+        if (cJSON_IsNumber(_v))                                                                                        \
+            global_var = (int32_t)_v->valuedouble;                                                                     \
+    } while (0)
 
-        _TS_REFRESH_STR ("auth_key",                tailscale_auth_key);
-        _TS_REFRESH_STR ("hostname",                tailscale_hostname);
-        _TS_REFRESH_STR ("login_server",            tailscale_login_server);
-        _TS_REFRESH_STR ("ipn_version",             tailscale_ipn_version);
-        _TS_REFRESH_STR ("advertise_routes",        tailscale_advertise_routes);
-        _TS_REFRESH_BOOL("enabled",                 tailscale_enabled);
-        _TS_REFRESH_NUM ("max_peers",               tailscale_max_peers);
-        _TS_REFRESH_NUM ("default_derp_region",     tailscale_default_derp_region);
+        _TS_REFRESH_STR("auth_key", tailscale_auth_key);
+        _TS_REFRESH_STR("hostname", tailscale_hostname);
+        _TS_REFRESH_STR("login_server", tailscale_login_server);
+        _TS_REFRESH_STR("ipn_version", tailscale_ipn_version);
+        _TS_REFRESH_STR("advertise_routes", tailscale_advertise_routes);
+        _TS_REFRESH_BOOL("enabled", tailscale_enabled);
+        _TS_REFRESH_NUM("max_peers", tailscale_max_peers);
+        _TS_REFRESH_NUM("default_derp_region", tailscale_default_derp_region);
         _TS_REFRESH_NUM("netcheck_threshold_ms", tailscale_netcheck_threshold_ms);
         _TS_REFRESH_BOOL("netcheck_override", tailscale_netcheck_override);
         _TS_REFRESH_BOOL("lan_bypass", tailscale_lan_bypass);
@@ -3142,8 +3149,8 @@ static esp_err_t tailscale_save_handler(httpd_req_t *req)
         _TS_REFRESH_BOOL("advertise_ap", tailscale_advertise_ap);
 
 #undef _TS_REFRESH_STR
-        #undef _TS_REFRESH_BOOL
-        #undef _TS_REFRESH_NUM
+#undef _TS_REFRESH_BOOL
+#undef _TS_REFRESH_NUM
         /* Store the value the peer table will actually use (1..build max). */
         if (cJSON_IsNumber(cJSON_GetObjectItem(s, "max_peers"))) {
             if (tailscale_max_peers < 1)

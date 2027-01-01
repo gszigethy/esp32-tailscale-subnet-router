@@ -39,9 +39,9 @@
 #define DNS_RELAY_PORT 53
 #define DNS_RELAY_BUF_SIZE 1232 /* The EDNS0 size resolvers settle on (no IP fragments). */
 #define DNS_RELAY_UP_TIMEOUT_MS 3500
-#define DNS_RELAY_BOOT_DELAY_MS 3000     /* Settle window before the first bind attempt. */
-#define DNS_RELAY_TX_RETRIES 4           /* upstream sendto ENOMEM: retry, don't drop the query */
-#define DNS_RELAY_TX_RETRY_MS   5        /* per-retry backoff; WiFi TX buffers free within a few ms */
+#define DNS_RELAY_BOOT_DELAY_MS 3000 /* Settle window before the first bind attempt. */
+#define DNS_RELAY_TX_RETRIES 4       /* upstream sendto ENOMEM: retry, don't drop the query */
+#define DNS_RELAY_TX_RETRY_MS 5      /* per-retry backoff; WiFi TX buffers free within a few ms */
 
 /* PSRAM-backed stacks (see xTaskCreateWithCaps below), so generous sizing is
  * cheap. Bumped 2026-06-10: at INFO verbosity (SD recorder sd_level=3) the
@@ -49,9 +49,9 @@
  * listener stack at boot -> "stack overflow in task dns_relay" PANIC -> boot
  * loop. The recorder's INFO option is user-selectable and must not be able to
  * crash these tasks. */
-#define DNS_LISTENER_STACK      8192
-#define DNS_WORKER_STACK        8192
-#define DNS_RELAY_TASK_PRIO     4
+#define DNS_LISTENER_STACK 8192
+#define DNS_WORKER_STACK 8192
+#define DNS_RELAY_TASK_PRIO 4
 #define DNS_WORKER_COUNT 2
 #define DNS_WORK_QUEUE_DEPTH 8
 
@@ -65,9 +65,9 @@
 
 #define DNS_RELAY_NVS_NS "tsr"
 #define KEY_ENABLED "dns_relay_en"
-#define KEY_UPSTREAM            "dns_relay_up"
+#define KEY_UPSTREAM "dns_relay_up"
 
-#define DEFAULT_FALLBACK_UPSTREAM 0x01010101UL  /* 1.1.1.1, network order written below. */
+#define DEFAULT_FALLBACK_UPSTREAM 0x01010101UL /* 1.1.1.1, network order written below. */
 
 static const char *TAG = "dns_relay";
 
@@ -102,11 +102,11 @@ static QueueHandle_t s_workq = NULL;
 
 /* ---- SPIRAM direct-mapped response cache ---- */
 typedef struct {
-    int64_t  expiry_us;                 /* esp_timer_get_time() deadline; 0 = empty slot */
+    int64_t expiry_us; /* esp_timer_get_time() deadline; 0 = empty slot */
     uint16_t key_len;
     uint16_t resp_len;
-    uint8_t  key[DNS_CACHE_KEY_MAX];    /* question section (from offset 12): qname+qtype+qclass */
-    uint8_t  resp[DNS_RELAY_BUF_SIZE];  /* full upstream response */
+    uint8_t key[DNS_CACHE_KEY_MAX];   /* question section (from offset 12): qname+qtype+qclass */
+    uint8_t resp[DNS_RELAY_BUF_SIZE]; /* full upstream response */
 } dns_cache_entry_t;
 static dns_cache_entry_t *s_cache = NULL; /* SPIRAM */
 static SemaphoreHandle_t s_cache_mtx = NULL;
@@ -214,7 +214,8 @@ static int dns_question_len(const uint8_t *p, int len) {
             return 0; /* compression / reserved in a question */
         i += 1 + c;
     }
-    if (i > len) return 0;
+    if (i > len)
+        return 0;
     int qlen = i - 12;
     return (qlen >= 5 && qlen <= DNS_CACHE_KEY_MAX) ? qlen : 0;
 }
@@ -242,10 +243,13 @@ static bool dns_answers(const uint8_t *q, int qlen, const uint8_t *r, int rlen) 
 
 /* Cacheable standard query? QR=0, opcode=0, QDCOUNT==1. */
 static bool dns_is_std_query(const uint8_t *p, int len) {
-    if (len < 12) return false;
-    if (p[2] & 0x80) return false;             /* QR=1 => a response, not a query */
-    if ((p[2] >> 3) & 0x0F) return false;      /* opcode != 0 (QUERY) */
-    return ((p[4] << 8) | p[5]) == 1;          /* QDCOUNT == 1 */
+    if (len < 12)
+        return false;
+    if (p[2] & 0x80)
+        return false; /* QR=1 => a response, not a query */
+    if ((p[2] >> 3) & 0x0F)
+        return false;                 /* opcode != 0 (QUERY) */
+    return ((p[4] << 8) | p[5]) == 1; /* QDCOUNT == 1 */
 }
 
 /* The question's name as text, e.g. "wifi.example.com". False when there is no
@@ -384,9 +388,9 @@ static void cache_put(const uint8_t *q, int key_len, const uint8_t *resp, int re
     dns_cache_entry_t *e = &s_cache[slot];
     bool was_other = (e->expiry_us != 0 && !(e->key_len == key_len && memcmp(e->key, q + 12, key_len) == 0));
     e->expiry_us = esp_timer_get_time() + (int64_t)ttl_s * 1000000;
-    e->key_len   = (uint16_t)key_len;
+    e->key_len = (uint16_t)key_len;
     memcpy(e->key, q + 12, key_len);
-    e->resp_len  = (uint16_t)resp_len;
+    e->resp_len = (uint16_t)resp_len;
     memcpy(e->resp, resp, resp_len);
     xSemaphoreGive(s_cache_mtx);
     st_inserts++;
